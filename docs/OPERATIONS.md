@@ -1,6 +1,6 @@
 # v0.4–v0.6 运行与性能指南
 
-本版源码版本为0.6.2；发布、安装和部署是独立步骤。先验证服务和客户端版本，再启用新能力。
+本版源码版本为0.6.3；发布、安装和部署是独立步骤。先验证服务和客户端版本，再启用新能力。
 
 ## 日常调用预算
 
@@ -8,16 +8,37 @@
 
 服务和客户端均支持v0.4时，`harness connect`或`setup`通过已有namespace目录接口确认`scoped-v2`，原子保存`write_protocol`。后续写入使用独立`/v2/scoped/start`、`finish`、`abort`和`documents`入口，授权、CAS、幂等和事务与v1共用，不重复请求health。服务不支持该路由时请求失败，不自动切到其他写入入口。既有配置默认v1，旧服务仍使用写前预检；配置回退可显式`--write-protocol v1`，回退旧二进制需恢复旧配置备份（旧客户端不识别新字段）。connect/setup不缓存授权，服务每次写入仍核验实时权限。
 
+## 日常简写
+
+以下简写由 v0.6.3 客户端解析，连接 v0.6.2 服务时不要求升级服务。先在本机 `harness start --help` 确认有 `[TASK]`；旧客户端继续用完整参数。目录已绑定时省略 `--project`，否则指明项目或用 `harness bind demo /path/to/demo` 一次绑定。
+
+| 要做什么 | 示例 | 行为 |
+| --- | --- | --- |
+| 只读背景 | `harness route '重试策略'` | 等同于 `route --scenario '重试策略' --content`，不建 Session |
+| 只看候选 | `harness route '重试策略' --candidates-only` | 默认不带正文，`--candidate-offset 3` 可翻页 |
+| 跟踪任务 | `harness start '修复重试策略'` | 一次 start，标题同时作为检索词，返回有界正文 |
+| 标题与检索重点不同 | `harness start '修复重试策略' --scenario 'coding retry_policy'` | 保存原标题，按指定场景检索 |
+| 只要交接和项目入口 | `harness start '盘点设备' --project-only` | 等同于简写显式传空 `--scenario`，不选流程、专题或候选；不改变读写空间 |
+| 一句进展 | `harness finish --session-id '<ID>' --sha '<SHA>' --group '<GROUP>' --current '已修复并验证'` | 等同于提交 `{"current":"已修复并验证"}`；交接状态默认 IDLE，旧列表不合并 |
+
+`start '标题'` 只在两项身份参数均省略且 `CODEX_THREAD_ID` 是小写带连字符的非零 UUID 时使用 `codex` 和该原生 ID。Pi、机器人和其他执行器应显式成对传 `--agent pi --native-session-id '<任务ID>'`，即使父进程带有 Codex 环境变量。没有可用身份时本地拒绝，不用设备 `agent_id` 替代，不生成随机会话。标题最多 100 字、单行；`--workstream-id` 继续用于已确认的长期目标。旧 `start --title ...` 不自动带入场景或正文。
+
+收尾使用原 `session_id`、`workstream_sha256` 和 `execution_group_id`，不从当前目录或最近任务猜测，不自动查询新 SHA。`--sha` 和 `--group` 是原长参数的别名。`--current` 与 `--result-file` 互斥；若需保留决策、阻塞、验证或下一步，把要保留的内容写入 JSON。命令行可能进入历史记录，只填写可公开的短摘要。简写不新增请求、不缓存交接；首次发现、旧服务预检和幂等重试仍按原规则。
+
+### 完整参数
+
 ```sh
-harness --timings start --agent codex --native-session-id '<原生任务ID>' --project demo --title '<目标>' --content
+harness --timings start --agent codex --native-session-id '<原生任务ID>' --project demo --title '<目标>' --scenario '<场景>' --content
 # 后续复用start返回的namespace、Session、Workstream SHA及执行组。
-cat /path/to/result.json | harness finish --session-id '<ID>' --expected-workstream-sha256 '<SHA>' --result-file -
+cat /path/to/result.json | harness finish --session-id '<ID>' --expected-workstream-sha256 '<SHA>' --execution-group-id '<GROUP>' --result-file -
 harness --scope shared finish --mode log --project demo --result-file /path/to/knowledge.json
 ```
 
 `--scope device`映射到已明确接入的本机空间；未配置或当前为shared时拒绝猜测。`--scope`是明确范围选择，不分析正文，不增加授权；跟踪收尾仍应复用原Session空间。`put --file -`也支持stdin，最多1MiB。stdin内存处理，不额外保存正文草稿或凭据。
 
 `finish`自动在本地校验结果JSON，与服务端共用无状态校验器；类型、条数、长度或触发词等错误会指出字段、期望格式及实际类型/数量，不回显错误正文，也不发HTTP。无需增加手动校验步骤。最新SHA、授权、已有流程累计长度和最终交接预算仍由服务端检查；两端都不截断。不同客户端/服务版本可能有协议差异，客户端校验通过不保证保存成功。
+
+**v0.6.3 正文超限提示**：跟踪收尾先用最短标题和目标估算下限，连这个下限都超过 600 字才在本地拒绝；不把 Session 限制套在 `--mode log` 上。服务返回 `saved:false` 的正文超限时，先看文档种类和超出量，不要一律去删专题。例如，`process` 已有正文加本次增量共 2,005 字时，优先精简 `result.process_learnings` 至少 5 字；交接则精简 `current` 或列表。月度日志以字节计，不按汉字数估算。确认未保存、修改结果后用新幂等键；超时或 5xx 结果未知时仍用原键和原正文重试，不按超限处理。
 
 `--timings`只向stderr输出`http_requests`和`cli_elapsed_ms`。后者为参数解析后的进程内墙钟时间，含配置准备及HTTP，不含OS进程启动、启动器、模型思考与工具往返。服务端handler耗时与它不同，不能直接当成任务总耗时或节省比例。
 

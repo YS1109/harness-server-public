@@ -1,0 +1,196 @@
+{
+  "version": "tantivy-routing-lab-v1",
+  "cases": [
+    {
+      "id": "chinese-rule",
+      "project": "agent-home",
+      "query": "请解释客户端规则的来源。",
+      "expected_topic": "client-rules",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "alias-rules",
+      "project": "agent-home",
+      "query": "embedded rules",
+      "expected_topic": "client-rules",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "code-symbol",
+      "project": "agent-home",
+      "query": "write_protocol",
+      "expected_topic": "client-rules",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "explicit-topic",
+      "project": "agent-home",
+      "query": "",
+      "topic": "namespace",
+      "expected_topic": "namespace",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "body-only-recovery",
+      "project": "agent-home",
+      "query": "琥珀风筝回环",
+      "expected_topic": "recovery-checkpoints",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "recovery-paraphrase",
+      "project": "agent-home",
+      "query": "进程意外终止以后，怎样从最近一次落盘进度接着处理，省去重新执行已做完的步骤？",
+      "expected_topic": "recovery-checkpoints",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "subject-over-example",
+      "project": "agent-home",
+      "query": "client_rules",
+      "expected_topic": "client-rules",
+      "expected_namespace": "shared",
+      "required_topics": [
+        "shared-http-service"
+      ]
+    },
+    {
+      "id": "background-with-task",
+      "project": "agent-home",
+      "query": "排查 HTTP 超时；客户端规则只是背景。",
+      "expected_topic": "shared-http-service",
+      "expected_namespace": "shared",
+      "required_topics": [
+        "client-rules"
+      ]
+    },
+    {
+      "id": "negation-with-task",
+      "project": "agent-home",
+      "query": "不要修改客户端规则；请说明知识空间的读取边界。",
+      "expected_topic": "namespace",
+      "expected_namespace": "shared",
+      "required_topics": [
+        "client-rules"
+      ]
+    },
+    {
+      "id": "other-own-topic",
+      "project": "other",
+      "query": "样包发布",
+      "expected_topic": "package-release",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "body-only-device",
+      "project": "agent-home",
+      "query": "青瓷罗盘",
+      "expected_topic": "device-calibration",
+      "expected_namespace": "device"
+    },
+    {
+      "id": "explicit-source-shared",
+      "project": "agent-home",
+      "query": "",
+      "topic": "sync-receipts",
+      "expected_topic": "sync-receipts",
+      "expected_namespace": "shared"
+    },
+    {
+      "id": "explicit-source-device",
+      "project": "agent-home",
+      "query": "",
+      "topic": "sync-receipts",
+      "expected_topic": "sync-receipts",
+      "expected_namespace": "device"
+    },
+    {
+      "id": "equal-topic-ambiguity",
+      "project": "agent-home",
+      "query": "镜像演练",
+      "expected_topic": null,
+      "required_topics": [
+        "mirror-east",
+        "mirror-west"
+      ]
+    },
+    {
+      "id": "negation-only",
+      "project": "agent-home",
+      "query": "不要修改客户端规则，也不用调整知识空间。",
+      "expected_topic": null,
+      "required_topics": [
+        "client-rules",
+        "namespace"
+      ]
+    },
+    {
+      "id": "example-only",
+      "project": "agent-home",
+      "query": "客户端规则仅作示例；HTTP 只是背景。",
+      "expected_topic": null,
+      "required_topics": [
+        "client-rules",
+        "shared-http-service"
+      ]
+    },
+    {
+      "id": "unrelated",
+      "project": "agent-home",
+      "query": "天文望远镜应该如何挑选目镜？",
+      "expected_topic": null
+    },
+    {
+      "id": "project-isolation",
+      "project": "other",
+      "query": "instructions",
+      "expected_topic": null,
+      "required_topics": [
+        "package-release"
+      ]
+    },
+    {
+      "id": "same-id-namespace-ambiguity",
+      "project": "agent-home",
+      "query": "同步凭条",
+      "expected_topic": null,
+      "required_topics": [
+        "sync-receipts"
+      ]
+    },
+    {
+      "id": "private-scope-excluded",
+      "project": "agent-home",
+      "query": "紫砂云鲸",
+      "expected_topic": null
+    },
+    {
+      "id": "archived-excluded",
+      "project": "agent-home",
+      "query": "退役控制台",
+      "expected_topic": null
+    },
+    {
+      "id": "missing-project",
+      "project": "missing-project",
+      "query": "instructions",
+      "expected_topic": null
+    },
+    {
+      "id": "missing-expected-topic",
+      "project": "agent-home",
+      "query": "虚构的缺失专题",
+      "expected_topic": "missing-topic"
+    },
+    {
+      "id": "missing-project-dependency",
+      "project": "agent-home",
+      "query": "instructions",
+      "expected_topic": "client-rules",
+      "expected_namespace": "shared",
+      "required_topics": [
+        "display-labels"
+      ]
+    }
+  ]
+}

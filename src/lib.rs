@@ -27,3 +27,5 @@ pub mod template_check;
 pub mod tenancy;
 
 pub mod routing_eval;
+#[cfg(feature = "routing-lab")]
+pub mod routing_lab;

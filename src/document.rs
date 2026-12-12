@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 pub type Documents = BTreeMap<String, String>;
 pub type Metadata = Map<String, Value>;
+pub(crate) const SESSION_BODY_LIMIT: usize = 600;
+pub(crate) const TOPIC_BODY_LIMIT: usize = 6000;
 static SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,127}$").unwrap());
 static MONTH_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}\.md$").unwrap());
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
@@ -83,6 +85,12 @@ pub fn render(meta: &Metadata, body: &str) -> Result<String> {
     let yaml = serde_yaml::to_string(meta).map_err(|_| invalid("元数据无法序列化"))?;
     Ok(format!("---\n{yaml}---\n\n{}\n", body.trim_end()))
 }
+/// Length of a body after passing through `render` and `parse`.
+pub(crate) fn rendered_body_characters(body: &str) -> usize {
+    let body = body.trim_end().trim_start_matches('\n');
+    body.chars().count() + usize::from(!body.is_empty())
+}
+
 pub fn string<'a>(m: &'a Metadata, key: &str) -> &'a str {
     m.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -101,13 +109,20 @@ pub fn validate(path: &str, content: &str) -> Result<()> {
     let kind = path_kind(path)?;
     let (_, path) = crate::namespace::split(path)?;
     reject_secrets(content)?;
-    if content.len()
-        > if kind == "log" || kind == "control_audit" {
-            2 * 1024 * 1024
-        } else {
-            256 * 1024
+    let capacity = if kind == "log" || kind == "control_audit" {
+        2 * 1024 * 1024
+    } else {
+        256 * 1024
+    };
+    if content.len() > capacity {
+        if kind == "log" {
+            return Err(Error::Budget {
+                kind: kind.to_owned(),
+                path: path.to_owned(),
+                actual: content.len(),
+                limit: capacity,
+            });
         }
-    {
         return Err(invalid("单文档超过容量限制（日志2MiB，其余256KiB）"));
     }
     if kind.starts_with("control_") {
@@ -130,16 +145,17 @@ pub fn validate(path: &str, content: &str) -> Result<()> {
     }
     let (m, body) = parse(content)?;
     let budget = match kind {
-        "session" => 600,
+        "session" => SESSION_BODY_LIMIT,
         "workstream" => 1200,
-        "project_topic" => 6000,
+        "project_topic" => TOPIC_BODY_LIMIT,
         _ => 2000,
     };
-    if body.chars().count() > budget {
+    let actual = body.chars().count();
+    if actual > budget {
         return Err(Error::Budget {
             kind: kind.to_owned(),
             path: path.to_owned(),
-            actual: body.chars().count(),
+            actual,
             limit: budget,
         });
     }

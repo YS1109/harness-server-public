@@ -1,10 +1,33 @@
 //! Shared stateless result validation. Authorization, CAS and accumulated budgets stay server-side.
 use crate::{
-    document::{reject_secrets, slug},
-    error::{Error, Result},
+    document::{
+        SESSION_BODY_LIMIT, TOPIC_BODY_LIMIT, reject_secrets, rendered_body_characters, slug,
+    },
+    error::{Error, Result, invalid},
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+pub const SUMMARY_INPUTS: &str =
+    "result.current 或交接列表（decisions、blockers、verification、next_steps）";
+
+/// Reject only handoffs that cannot fit even with the shortest stored title and goal.
+pub fn validate_for_cli(v: &Value, tracked: bool) -> Result<()> {
+    validate(v)?;
+    if tracked {
+        // Valid Session metadata requires a nonempty title. An existing goal can be empty.
+        let body = crate::engine::state_body("x", "", v)?;
+        let minimum = rendered_body_characters(&body);
+        if minimum > SESSION_BODY_LIMIT {
+            return Err(invalid(format!(
+                "Session 正文至少 {minimum} 字，上限 {SESSION_BODY_LIMIT} 字。精简 {SUMMARY_INPUTS}，让正文至少减少 {} 字。未发送，未保存。",
+                minimum - SESSION_BODY_LIMIT
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn fail(field: &str, expected: &str, actual: Value) -> Error {
     Error::Field {
         field: field.into(),
@@ -145,11 +168,14 @@ pub fn validate(v: &Value) -> Result<()> {
             text(&t["title"], &format!("{p}.title"), usize::MAX, true)?;
             text(&t["summary"], &format!("{p}.summary"), 160, true)?;
             let body = text(&t["body"], &format!("{p}.body"), usize::MAX, true)?;
-            let n = body.trim_end().trim_start_matches('\n').chars().count();
-            if n > 6000 {
+            let n = rendered_body_characters(body);
+            if n > TOPIC_BODY_LIMIT {
                 return Err(fail(
                     &format!("{p}.body"),
-                    "at most 6000 characters",
+                    &format!(
+                        "at most {TOPIC_BODY_LIMIT} characters after rendering (精简至少 {} 字)",
+                        n - TOPIC_BODY_LIMIT
+                    ),
                     Value::from(n),
                 ));
             }

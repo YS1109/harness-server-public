@@ -1,6 +1,6 @@
 # Harness Server
 
-Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.6.2**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
+Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.6.3**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
 
 服务集中存储 Markdown，客户端通过 HTTP 路由记忆、维护 Session/Workstream 和提交结果。本版使用 Rust 引擎，不执行原 agent-home Python 引擎。**v1 是有限协议，不承诺兼容旧 Python 的全部 flags、字段或行为。**
 
@@ -31,6 +31,10 @@ v0.4.1减少保存校验中的重复解析，仍完整检查文档与关联；�
 `/admin` 增加运行概览、近7/30/90天成本统计、最近交接、执行任务只读查询，以及搜索、状态筛选和更新时间排序。统计独立保存到服务本地，重启保留，不进入记忆/备份。磁盘容量按需读取，统计展示各命令阶段耗时和采样时间；筛选保留、检查点与尝试时间线便于续查。容量页面只读，维护需显式执行。使用、升级边界与指标口径见 [运行与性能指南](docs/OPERATIONS.md)。显式检索质量评测见[路由评测指南](docs/ROUTING-EVALUATION.md)，不增加每轮评分；任务净收益尚未测量。正式安装包状态以Releases为准；本机安装和云端部署不会因源码更新自动升级。
 
 文档模板作为独立Markdown资源按需get，支持原文读写、template列表与备份，不进入普通route/start正文。旧模板补迁与回退边界见[模板资源指南](docs/TEMPLATE-RESOURCES.md)。
+
+## 可选的本地检索实验
+
+源码额外提供 `routing-lab` feature 和独立 `harness-routing-lab` 工具，对同一份本地 Markdown JSON 语料比较现有规则、Tantivy BM25、规则优先补召回、仅重排候选摘要和纯数据任务退回候选。报告分开统计正文加载和候选首位/前三命中。默认服务、客户端、Release 和镜像构建不启用此 feature；工具不连接服务、不修改存储或客户端配置。两套合成用例、构建命令、分词和实测边界见 [离线检索实验](docs/ROUTING-LAB.md)。它是按需评测工具，不增加日常 Harness 调用。
 
 ## Agent 身份与 namespace
 
@@ -110,6 +114,20 @@ cargo install --path . --locked --bin harness
 
 以下示例假定客户端终端已设置 `HARNESS_TOKEN`；客户端从环境读取 Bearer token，不在配置中保存 token 值。
 
+### 日常简写（客户端 v0.6.3 起）
+
+已绑定项目目录时，**只查背景和跟踪任务二选一**。无需背景或交接的小任务不用运行命令。未绑定加 `--project demo`。
+
+```sh
+harness route '重试策略'                       # 只读，直接返回匹配正文
+harness start '修复重试策略'                    # 直接跟踪并按标题检索，不先 route
+harness finish --session-id '<ID>' --sha '<SHA>' --group '<GROUP>' --current '已修复并验证'
+```
+
+`start` 简写在 Codex 中使用当前线程 ID；其他 Agent 显式传 `--agent pi --native-session-id '<任务ID>'`。只需交接和项目入口时加 `--project-only`。`finish` 使用本次 `start` 返回的三个值；`--current` 仅提交一句进展，**不会保留上轮交接列表**。需要保留决策、阻塞、下一步、改变状态或写知识时用 `--result-file`。详见[简写与兼容边界](docs/OPERATIONS.md#日常简写)。
+
+### 完整参数与结构化结果
+
 ```sh
 harness --url http://127.0.0.1:8080 health
 harness --url http://127.0.0.1:8080 stats
@@ -117,7 +135,7 @@ harness --url http://127.0.0.1:8080 route --project demo --scenario 'coding task
 harness --url http://127.0.0.1:8080 start --agent codex --native-session-id '<原始任务ID>' --project demo --workstream-id demo-task --title task --scenario coding
 ```
 
-记录实际 `start` 响应中的 Session ID、execution group（若有）及 Workstream SHA-256。`finish` 用 JSON 文件提交结果；先将下面的最小示例保存为本机 `/tmp/result.json`，并按实际结果修改：
+记录实际 `start` 响应中的 Session ID、execution group（若有）及 Workstream SHA-256。`finish` 用 JSON 文件提交结构化结果时，先将下面的最小示例保存为本机 `/tmp/result.json`，并按实际结果修改：
 
 ```json
 {

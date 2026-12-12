@@ -1,6 +1,6 @@
 [package]
 name = "harness-server"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 rust-version = "1.88"
 default-run = "harness-server"
@@ -8,6 +8,7 @@ default-run = "harness-server"
 [features]
 default = ["service"]
 service = ["dep:argon2", "dep:axum", "dep:rand_core", "dep:reqwest", "dep:rpassword", "dep:subtle", "dep:tokio", "dep:tower"]
+routing-lab = ["dep:tantivy"]
 
 [[bin]]
 name = "harness-server"
@@ -18,6 +19,11 @@ required-features = ["service"]
 name = "harness"
 path = "src/bin/harness.rs"
 required-features = ["service"]
+
+[[bin]]
+name = "harness-routing-lab"
+path = "src/bin/harness-routing-lab.rs"
+required-features = ["routing-lab"]
 
 [dependencies]
 argon2 = { version = "0.5.3", features = ["std"], optional = true }
@@ -36,6 +42,7 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = { version = "2", optional = true }
 tar = "0.4"
+tantivy = { version = "0.27.0", default-features = false, optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }

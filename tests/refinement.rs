@@ -96,18 +96,40 @@ fn invalid_result_is_rejected_locally_without_http_or_mutation() {
         json!({"url":format!("http://{}",listener.local_addr().unwrap())}).to_string(),
     )
     .unwrap();
-    for (value, field) in [
+    for (mode, value, expected) in [
         (
+            "log",
             json!({"current":"Done","verification":"not-an-array"}),
-            "result.verification",
+            &["result.verification"][..],
         ),
         (
+            "log",
             json!({"current":"Done","project_topics":[{"topic_id":"topic","title":"Title","summary":"Short","triggers":["1","2","3","4","5","6","7","8","9"],"body":"Knowledge"}]}),
-            "result.project_topics[0].triggers",
+            &["result.project_topics[0].triggers"],
         ),
         (
+            "log",
             json!({"current":"Done","verification":["中".repeat(121)]}),
-            "result.verification[0]",
+            &["result.verification[0]"],
+        ),
+        (
+            "log",
+            json!({"current":"Done","project_topics":[{"topic_id":"topic","title":"Title","summary":"Short","triggers":["topic"],"body":format!("\n{}\n\u{3000}", "中".repeat(6000))}]}),
+            &[
+                "result.project_topics[0].body",
+                "actual 6001",
+                "精简至少 1 字",
+            ],
+        ),
+        (
+            "tracked",
+            json!({"current":"中".repeat(440),"decisions":["🧪".repeat(120)]}),
+            &[
+                "Session 正文至少 611 字",
+                "result.current",
+                "decisions",
+                "至少减少 11 字",
+            ],
         ),
     ] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
@@ -117,7 +139,7 @@ fn invalid_result_is_rejected_locally_without_http_or_mutation() {
                 "--timings",
                 "finish",
                 "--mode",
-                "log",
+                mode,
                 "--project",
                 "demo",
                 "--result-file",
@@ -141,8 +163,11 @@ fn invalid_result_is_rejected_locally_without_http_or_mutation() {
         let o = child.wait_with_output().unwrap();
         assert!(!o.status.success());
         let error = String::from_utf8_lossy(&o.stderr);
-        assert!(error.contains(field), "{error}");
+        for text in expected {
+            assert!(error.contains(text), "{error}");
+        }
         assert!(error.contains("\"http_requests\":0"));
+        assert!(!error.contains("Idempotency-Key"));
         assert!(o.stdout.is_empty());
     }
     assert!(listener.accept().is_err());
@@ -345,6 +370,152 @@ async fn invalid_server_result_keeps_revision_and_receipts_unchanged() {
     assert_eq!(before["storage"]["revision"], after["storage"]["revision"]);
     assert_eq!(before["storage"]["receipts"], after["storage"]["receipts"]);
 }
+
+#[tokio::test]
+async fn finish_process_budget_failure_rolls_back_handoff_topic_and_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = service(dir.path());
+    let process = document::render(
+        json!({
+            "schema_version":1,"memory_type":"process","process_id":"budget",
+            "title":"Budget","status":"ACTIVE","verified_at":"unknown"
+        })
+        .as_object()
+        .unwrap(),
+        &"中".repeat(1960),
+    )
+    .unwrap();
+    for (key, path, content) in [
+        ("project", "memory/project/demo.md", project("demo")),
+        ("process", "memory/process/budget.md", process),
+    ] {
+        let (status, body) = call(
+            &app,
+            false,
+            "PUT",
+            "/v2/scoped/documents",
+            json!({"path":path,"content":content}),
+            Some(key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, start) = call(
+        &app,
+        false,
+        "POST",
+        "/v2/scoped/start",
+        json!({"agent":"test","native_session_id":"budget","project":"demo","title":"Task"}),
+        Some("start"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let (_, before) = call(&app, true, "GET", "/admin/api/runtime", Value::Null, None).await;
+    let mut finish = json!({
+        "session_id": start["session_id"],
+        "expected_workstream_sha256": start["workstream_sha256"],
+        "result": {
+            "status": "COMPLETED",
+            "current": "中".repeat(541),
+            "project_topics": [{
+                "topic_id":"budget","title":"Budget","summary":"Boundary","triggers":["budget"],
+                "body":format!("\n{}\n\u{3000}", "中".repeat(5999))
+            }],
+            "process_id": "budget",
+            "process_learnings": ["新".repeat(40)]
+        }
+    });
+    let (status, failed) = call(
+        &app,
+        false,
+        "POST",
+        "/v2/scoped/finish",
+        finish.clone(),
+        Some("over-budget"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    let details = &failed["error"]["details"];
+    assert_eq!(details["kind"], "process");
+    assert_eq!(details["path"], "memory/process/budget.md");
+    assert_eq!(details["actual"], 2005);
+    assert_eq!(details["limit"], 2000);
+    assert_eq!(details["reduce_by"], 5);
+    assert_eq!(details["saved"], false);
+    let (_, after) = call(&app, true, "GET", "/admin/api/runtime", Value::Null, None).await;
+    assert_eq!(before["storage"]["revision"], after["storage"]["revision"]);
+    assert_eq!(before["storage"]["receipts"], after["storage"]["receipts"]);
+
+    finish["result"]["process_learnings"][0] = json!("新".repeat(35));
+    for idempotent in [false, true] {
+        let (status, saved) = call(
+            &app,
+            false,
+            "POST",
+            "/v2/scoped/finish",
+            finish.clone(),
+            Some("corrected"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["memory_updates"], 2);
+        assert_eq!(saved["idempotent"], idempotent);
+    }
+}
+
+#[tokio::test]
+async fn log_only_finish_reports_accumulated_bytes_and_accepts_a_shorter_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let month = chrono::Utc::now().format("%Y-%m");
+    let path = format!("memory/logs/{month}.md");
+    let capacity = 2 * 1024 * 1024;
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .import(Documents::from([(
+            path.clone(),
+            "a".repeat(capacity - 1000),
+        )]))
+        .unwrap();
+    drop(store);
+    let app = service(dir.path());
+    let (_, before) = call(&app, true, "GET", "/admin/api/runtime", Value::Null, None).await;
+    let mut finish = json!({"mode":"log","project":"demo","result":{"current":"中".repeat(900)}});
+    let (status, failed) = call(
+        &app,
+        false,
+        "POST",
+        "/v2/scoped/finish",
+        finish.clone(),
+        Some("long-entry"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    let details = &failed["error"]["details"];
+    assert_eq!(details["kind"], "log");
+    assert_eq!(details["path"], path);
+    assert_eq!(details["unit"], "bytes");
+    assert_eq!(details["limit"], capacity);
+    let actual = details["actual"].as_u64().unwrap();
+    assert!(actual >= (capacity + 1700) as u64);
+    assert_eq!(details["reduce_by"], actual - capacity as u64);
+    let (_, after) = call(&app, true, "GET", "/admin/api/runtime", Value::Null, None).await;
+    assert_eq!(before["storage"]["revision"], after["storage"]["revision"]);
+    assert_eq!(before["storage"]["receipts"], after["storage"]["receipts"]);
+
+    finish["result"]["current"] = json!("a".repeat(650));
+    let (status, saved) = call(
+        &app,
+        false,
+        "POST",
+        "/v2/scoped/finish",
+        finish,
+        Some("short-entry"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["mode"], "LOG_ONLY");
+}
+
 #[tokio::test]
 async fn evaluation_client_makes_one_readonly_request_and_checks_all_scopes() {
     use axum::middleware::{self, Next};

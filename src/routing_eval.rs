@@ -89,6 +89,18 @@ pub fn evaluate(
     namespace: &str,
     value: &Value,
 ) -> Result<Value> {
+    evaluate_with(docs, scopes, namespace, value, |_, docs, scopes, v| {
+        engine::route_scoped(docs, scopes, v)
+    })
+}
+/// The lab reuses dependency checks and scoring instead of changing expected answers.
+pub(crate) fn evaluate_with(
+    docs: &Documents,
+    scopes: &[String],
+    namespace: &str,
+    value: &Value,
+    mut route: impl FnMut(&Case, &Documents, &[String], &Value) -> Result<Value>,
+) -> Result<Value> {
     let suite = parse(value)?;
     let mut related = Documents::new();
     for ns in scopes {
@@ -130,7 +142,7 @@ pub fn evaluate(
         let routed = if missing {
             None
         } else {
-            engine::route_scoped(docs, scopes, &request).ok()
+            route(c, docs, scopes, &request).ok()
         };
         let available = routed
             .as_ref()

@@ -1,0 +1,9 @@
+{
+  "memory/project/sample.md": "---\nschema_version: 1\nmemory_type: project\nproject_id: sample\ntitle: 合成样本\nstatus: ACTIVE\nverified_at: unknown\n---\n\n# 合成项目入口\n",
+  "memory/process/handling.md": "---\nschema_version: 1\nmemory_type: process\nprocess_id: handling\ntitle: 样本处理\nstatus: ACTIVE\nverified_at: unknown\ntriggers: [\"盘点\", \"去重\"]\n---\n\n# 合成流程\n",
+  "memory/project/sample/items.md": "---\nschema_version: 1\nmemory_type: project_topic\nproject_id: sample\ntopic_id: items\ntitle: 物件管理\nstatus: ACTIVE\nverified_at: unknown\nsummary: 物件的登记与校验约定。\ntriggers: [\"设备\", \"色卡\", \"样本\"]\n---\n\n# 合成物件规则\n",
+  "memory/project/sample/rows.md": "---\nschema_version: 1\nmemory_type: project_topic\nproject_id: sample\ntopic_id: rows\ntitle: 导入约定\nstatus: ACTIVE\nverified_at: unknown\nsummary: 表格导入的字段约定。\ntriggers: [\"CSV\", \"清单\"]\n---\n\n# 合成导入规则\n",
+  "namespaces/bench/memory/project/sample.md": "---\nschema_version: 1\nmemory_type: project\nproject_id: sample\ntitle: 合成工作台\nstatus: ACTIVE\nverified_at: unknown\n---\n\n# 工作台入口\n",
+  "namespaces/bench/memory/project/sample/items.md": "---\nschema_version: 1\nmemory_type: project_topic\nproject_id: sample\ntopic_id: items\ntitle: 工作台物件\nstatus: ACTIVE\nverified_at: unknown\nsummary: 工作台上的登记约定。\ntriggers: [\"标签\", \"样本\"]\n---\n\n# 工作台物件规则\n",
+  "namespaces/bench/memory/project/sample/notes.md": "---\nschema_version: 1\nmemory_type: project_topic\nproject_id: sample\ntopic_id: notes\ntitle: 批注约定\nstatus: ACTIVE\nverified_at: unknown\nsummary: 批注的写入规范。\ntriggers: [\"批注\"]\n---\n\n# 合成批注规则\n"
+}

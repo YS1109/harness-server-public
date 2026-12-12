@@ -95,11 +95,17 @@ enum Command {
         #[arg(long)]
         document_file: PathBuf,
     },
+    /// Read project context without creating a Session.
+    #[command(after_help = "Example: harness route 'retry policy' --project demo")]
     Route {
+        /// Search and return bounded content. Candidate browsing stays metadata-only.
+        #[arg(conflicts_with = "scenario", value_parser = nonblank)]
+        query: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        #[arg(long, default_value = "")]
-        scenario: String,
+        /// Explicit query; use --content to include the matching documents.
+        #[arg(long)]
+        scenario: Option<String>,
         #[arg(long)]
         topic: Option<String>,
         #[arg(long)]
@@ -114,22 +120,38 @@ enum Command {
         #[arg(long)]
         explain: bool,
     },
+    /// Start or resume tracking and retrieve context in one operation.
+    #[command(
+        after_help = "Example: harness start 'Review retry policy' --project demo\nWith TASK, omit both identity flags only in a Codex thread (CODEX_THREAD_ID)."
+    )]
     Start {
+        /// Title and default search query; includes bounded content.
+        #[arg(conflicts_with = "title", value_parser = nonblank)]
+        task: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        #[arg(long)]
-        agent: String,
-        #[arg(long)]
-        native_session_id: String,
-        #[arg(long)]
-        title: String,
+        #[arg(long, required_unless_present = "task", requires = "native_session_id")]
+        agent: Option<String>,
+        #[arg(long, required_unless_present = "task", requires = "agent")]
+        native_session_id: Option<String>,
+        /// Explicit title only; does not implicitly set --scenario or --content.
+        #[arg(long, required_unless_present = "task")]
+        title: Option<String>,
         #[arg(long)]
         workstream_id: Option<String>,
-        #[arg(long, default_value = "")]
-        scenario: String,
+        /// Override the task query; an empty string disables title-based retrieval.
+        #[arg(long)]
+        scenario: Option<String>,
+        /// Keep the handoff and project entry but skip topic and process matching.
+        #[arg(long, requires = "task", conflicts_with = "scenario")]
+        project_only: bool,
         #[arg(long)]
         content: bool,
     },
+    /// Save a handoff using the Session ID and Workstream SHA returned by start.
+    #[command(
+        after_help = "Example: harness finish --session-id <ID> --sha <SHA> --group <GROUP> --current 'Tests passed'"
+    )]
     Finish {
         #[arg(long, default_value = "tracked")]
         mode: String,
@@ -137,17 +159,22 @@ enum Command {
         project: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
-        #[arg(long)]
-        result_file: PathBuf,
-        #[arg(long)]
+        /// Replace the handoff with a current-only summary (IDLE); use JSON for lists or knowledge.
+        #[arg(long, conflicts_with = "result_file", value_parser = nonblank)]
+        current: Option<String>,
+        /// Structured JSON; use - for stdin.
+        #[arg(long, required_unless_present = "current")]
+        result_file: Option<PathBuf>,
+        #[arg(long, visible_alias = "sha")]
         expected_workstream_sha256: Option<String>,
-        #[arg(long)]
+        #[arg(long, visible_alias = "group")]
         execution_group_id: Option<String>,
     },
     Get {
         #[arg(long)]
         path: String,
     },
+    /// Browse document summaries without fetching bodies.
     List {
         #[arg(long)]
         q: Option<String>,
@@ -155,10 +182,12 @@ enum Command {
         status: Option<String>,
         #[arg(long,value_parser=["path","updated_desc"],default_value="path")]
         sort: String,
+        /// knowledge, project, project_topic, process, template, session, workstream or log.
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Page size (1-50). Use --offset for subsequent pages.
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long, default_value_t = 0)]
@@ -216,6 +245,23 @@ fn skip_daily(command: &Command, config: Option<&Config>) -> bool {
         || (explicit.is_none()
             && infer
             && config.is_some_and(|cfg| project(None, cfg).is_ok_and(|p| p == "daily")))
+}
+
+fn nonblank(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("expected non-blank text".into())
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn codex_thread_id() -> Result<String, &'static str> {
+    std::env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == *id)
+        })
+        .ok_or("no valid CODEX_THREAD_ID; pass --agent and --native-session-id together")
 }
 
 fn tenant_slug(value: &str) -> Result<String, String> {
@@ -524,10 +570,10 @@ fn project(explicit: Option<String>, cfg: &Config) -> Result<String, Box<dyn std
     }
     candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
     if candidates.is_empty() {
-        return Err("provide --project or configure a local project binding".into());
+        return Err("provide --project <id> or run harness bind <id> <project-root> once".into());
     }
     if candidates.len() > 1 && candidates[0].0 == candidates[1].0 {
-        return Err("ambiguous local project bindings".into());
+        return Err("ambiguous local project bindings; provide --project <id>".into());
     }
     Ok(candidates[0].1.clone())
 }
@@ -796,6 +842,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", json!({"mode":"SKIP"}));
         return Ok(());
     }
+    if let Command::Start {
+        task: Some(_),
+        agent,
+        native_session_id,
+        ..
+    } = &mut args.command
+        && agent.is_none()
+        && native_session_id.is_none()
+    {
+        *native_session_id = Some(codex_thread_id()?);
+        *agent = Some("codex".into());
+    }
     let tenant = config_tenant(&args, &mut cfg)?;
     if let Command::Setup {
         token_env: Some(name),
@@ -1012,6 +1070,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
         ),
         Command::Route {
+            query,
             project: p,
             scenario,
             topic,
@@ -1021,6 +1080,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             candidate_offset,
             explain,
         } => {
+            let content = content || (query.is_some() && !candidates_only && candidate_offset == 0);
+            let scenario = query.or(scenario).unwrap_or_default();
             let mut value = json!({"project":project(p,&cfg)?,"scenario":scenario,"topic":topic.unwrap_or_default(),"topic_namespace":topic_namespace.unwrap_or_default(),"content":content,"candidates_only":candidates_only,"candidate_offset":candidate_offset});
             if explain {
                 value["explain"] = json!(true);
@@ -1028,31 +1089,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("POST", "route", value, None)
         }
         Command::Start {
+            task,
             project: p,
             agent,
             native_session_id,
             title,
             workstream_id,
             scenario,
+            project_only,
             content,
-        } => (
-            "POST",
-            "start",
-            json!({"project":project(p,&cfg)?,"agent":agent,"native_session_id":native_session_id,"title":title,"workstream_id":workstream_id.unwrap_or_default(),"scenario":scenario,"content":content}),
-            None,
-        ),
+        } => {
+            let content = content || task.is_some();
+            let scenario = if project_only {
+                String::new()
+            } else {
+                scenario.or_else(|| task.clone()).unwrap_or_default()
+            };
+            let title = task.or(title).ok_or("provide TASK or --title")?;
+            (
+                "POST",
+                "start",
+                json!({
+                    "project": project(p, &cfg)?,
+                    "agent": agent,
+                    "native_session_id": native_session_id,
+                    "title": title,
+                    "workstream_id": workstream_id.unwrap_or_default(),
+                    "scenario": scenario,
+                    "content": content,
+                }),
+                None,
+            )
+        }
         Command::Finish {
             mode,
             project: p,
             session_id,
+            current,
             result_file,
             expected_workstream_sha256,
             execution_group_id,
         } => {
-            let result: Value = serde_json::from_str(&read_input(&result_file)?)?;
-            harness_server::result_schema::validate(&result)?;
+            let result: Value = match current {
+                Some(summary) => json!({"current":summary}),
+                None => serde_json::from_str(&read_input(
+                    &result_file.ok_or("provide --current or --result-file")?,
+                )?)?,
+            };
+            let log_only = matches!(mode.as_str(), "log" | "log_only");
+            harness_server::result_schema::validate_for_cli(&result, !log_only)
+                .map_err(|error| error.to_string())?;
             let mut payload = json!({"mode":mode,"result":result});
-            if matches!(mode.as_str(), "log" | "log_only") {
+            if log_only {
                 payload["project"] = json!(project(p, &cfg)?);
             } else {
                 if let Some(p) = p {
@@ -1062,7 +1150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     json!(session_id.ok_or("tracked finish requires --session-id")?);
                 payload["expected_workstream_sha256"] = json!(
                     expected_workstream_sha256
-                        .ok_or("tracked finish requires the SHA from start")?
+                        .ok_or("tracked finish requires --sha <workstream_sha256 from start>")?
                 );
             }
             if let Some(g) = execution_group_id {
@@ -1277,6 +1365,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let body = response.text().await?;
     if !status.is_success() {
+        if path == "finish"
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && let Some(hint) = finish_budget_hint(&body, &value["result"])
+        {
+            eprintln!("{hint}");
+        }
         if status.is_server_error() && method != "GET" && !readonly_post {
             eprintln!(
                 "write outcome unknown; retry the identical payload with the same idempotency key"
@@ -1369,6 +1463,54 @@ fn validate_token_env(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+fn finish_budget_hint(body: &str, result: &Value) -> Option<String> {
+    use harness_server::result_schema::SUMMARY_INPUTS;
+
+    let response: Value = serde_json::from_str(body).ok()?;
+    let error = &response["error"];
+    let details = &error["details"];
+    if error["code"] != "validation" || details["field"] != "body" || details["saved"] != false {
+        return None;
+    }
+    let path = details["path"].as_str()?;
+    // Older services already return actual and limit, but omit reduce_by.
+    let excess = details["actual"]
+        .as_u64()?
+        .checked_sub(details["limit"].as_u64()?)
+        .filter(|n| *n > 0)?;
+    let (unit, action) = match (details["kind"].as_str()?, details["unit"].as_str()?) {
+        ("session" | "workstream", "characters") => (
+            "字",
+            format!("精简 {SUMMARY_INPUTS}。若结果已无法再精简，检查该文档的标题和目标。"),
+        ),
+        ("process", "characters") => (
+            "字",
+            "精简或减少 result.process_learnings。新建流程时也可缩短 result.process_title。"
+                .to_owned(),
+        ),
+        ("project_topic", "characters") => {
+            let id = path.rsplit('/').next()?.strip_suffix(".md")?;
+            let index = result["project_topics"]
+                .as_array()?
+                .iter()
+                .position(|topic| topic["topic_id"].as_str() == Some(id))?;
+            ("字", format!("精简 result.project_topics[{index}].body。"))
+        }
+        ("project", "characters") => (
+            "字",
+            "检查项目入口和生成的专题索引。若索引因本次专题变更增长，缩短 result.project_topics 的 title、summary，或减少本次新增专题。".to_owned(),
+        ),
+        ("log", "bytes") => (
+            "字节",
+            format!("精简 {SUMMARY_INPUTS} 以缩短本次日志。若本月日志余量不足以追加最短记录，需要先维护存储。"),
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{path} 正文至少需减少 {excess} {unit}。{action} 未保存，修改后用新幂等键提交。"
+    ))
+}
+
 fn read_input(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
     if path == std::path::Path::new("-") {
         use std::io::Read;
@@ -1409,6 +1551,22 @@ impl Drop for Timings {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn finish_budget_hint_understands_legacy_details_and_requires_known_counts() {
+        let mut response = json!({"error":{"code":"validation","details":{
+            "field":"body","kind":"session","path":"handoffs/sessions/completed/test.md",
+            "actual":604,"limit":600,"saved":false,"unit":"characters"
+        }}});
+        let result = json!({"current":"Demo"});
+        let hint = finish_budget_hint(&response.to_string(), &result).unwrap();
+        assert!(hint.contains("至少需减少 4 字"), "{hint}");
+        assert!(hint.contains("result.current"), "{hint}");
+        response["error"]["details"]["saved"] = Value::Null;
+        assert!(finish_budget_hint(&response.to_string(), &result).is_none());
+        let generic = json!({"error":{"code":"validation","details":{"saved":false}}});
+        assert!(finish_budget_hint(&generic.to_string(), &result).is_none());
+    }
 
     fn catalog() -> Vec<Value> {
         vec![

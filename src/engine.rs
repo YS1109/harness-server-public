@@ -83,6 +83,20 @@ fn lexical_match(query: &str, term: &str) -> bool {
         query.contains(term)
     }
 }
+/// Shared query boundaries for the normal router and the opt-in offline experiment.
+pub(crate) fn routing_query(scenario: &str) -> Result<(String, usize)> {
+    let raw = scenario.to_lowercase();
+    if raw.chars().count() > 2000 {
+        return Err(invalid("检索问题超过2000字"));
+    }
+    let positive = Regex::new(r"(?:不要|不用|别|无需|不需要|不再|不做|不改|禁止)[^，,。；;]*")
+        .unwrap()
+        .replace_all(&raw, "")
+        .to_string();
+    let background = Regex::new(r"[^，,。；;！？!?\n]*(?:只是背景|仅作背景|仅为背景|仅作为背景|仅供参考|只是示例|仅作示例|仅作为示例)[^，,。；;！？!?\n]*").unwrap();
+    let count = background.find_iter(&positive).count();
+    Ok((background.replace_all(&positive, "").to_string(), count))
+}
 pub fn route(docs: &Documents, v: &Value) -> Result<Value> {
     route_sources(docs, v, None)
 }
@@ -217,21 +231,9 @@ fn route_sources(docs: &Documents, v: &Value, scopes: Option<&[String]>) -> Resu
     } else {
         canonical(docs, project)?
     };
-    let raw = text(v, "scenario").to_lowercase();
     let explain = v.get("explain").and_then(Value::as_bool).unwrap_or(false);
-    // Negated clauses cannot promote automatic selections or weak candidates.
-    if raw.chars().count() > 2000 {
-        return Err(invalid("检索问题超过2000字"));
-    }
-    let positive = Regex::new(r"(?:不要|不用|别|无需|不需要|不再|不做|不改|禁止)[^，,。；;]*")
-        .unwrap()
-        .replace_all(&raw, "")
-        .to_string();
-    // Only explicit background/example clauses are excluded. Ordinary HTTP/code
-    // mentions still participate; no positional preference or broad score cutoff.
-    let background = Regex::new(r"[^，,。；;！？!?\n]*(?:只是背景|仅作背景|仅为背景|仅作为背景|仅供参考|只是示例|仅作示例|仅作为示例)[^，,。；;！？!?\n]*").unwrap();
-    let ignored_background_clauses = background.find_iter(&positive).count();
-    let query = background.replace_all(&positive, "").to_string();
+    // Negated and explicitly background/example clauses cannot promote selections.
+    let (query, ignored_background_clauses) = routing_query(text(v, "scenario"))?;
     let offset = v
         .get("candidate_offset")
         .map(|x| {
@@ -730,7 +732,7 @@ pub fn start(state: &mut State, v: &Value) -> Result<Value> {
         json!({"mode":"TRACKED","session_id":session_id,"workstream_id":ws,"workstream_sha256":ws_hash,"session_action":if existing.is_some(){"continued"}else{"created"},"execution_group_id":uuid::Uuid::new_v4().simple().to_string(),"memories":memories,"handoff":{"session":item(&state.documents,&sp),"workstream":item(&state.documents,&ws_path)},"handoff_characters":state.documents[&sp].chars().count()+state.documents[&ws_path].chars().count()}),
     )
 }
-fn state_body(title: &str, goal: &str, result: &Value) -> Result<String> {
+pub(crate) fn state_body(title: &str, goal: &str, result: &Value) -> Result<String> {
     let current = required(result, "current")?;
     let list = |key: &str| -> Result<String> {
         let Some(v) = result.get(key) else {

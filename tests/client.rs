@@ -11,7 +11,234 @@ fn client(config: &Path) -> Command {
     command.env_remove("HARNESS_AGENT_ID");
     command.env_remove("HARNESS_NAMESPACE");
     command.env_remove("HARNESS_READ_NAMESPACES");
+    command.env_remove("CODEX_THREAD_ID");
     command
+}
+
+#[tokio::test]
+async fn short_commands_use_the_existing_scoped_protocol_and_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mut store = Store::open(temp.path().join("store")).unwrap();
+    let meta = json!({"schema_version":1,"memory_type":"project","project_id":"demo",
+        "title":"Demo","status":"ACTIVE","verified_at":"unknown"});
+    store.state.documents.insert(
+        "memory/project/demo.md".into(),
+        harness_server::document::render(meta.as_object().unwrap(), "# Demo").unwrap(),
+    );
+    harness_server::engine::finish(
+        &mut store.state,
+        &json!({"mode":"log","project":"demo","result":{
+            "current":"Seed","process_id":"coding","process_learnings":["Use a bounded retry."],
+            "project_topics":[{
+                "topic_id":"retries","title":"Retries","summary":"Retry limits",
+                "triggers":["重试策略"],"body":"# Retry fixture"
+            }]
+        }}),
+    )
+    .unwrap();
+    let app = api::router(store, vec![token.clone()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = temp.path().join("client.json");
+    let settings = json!({
+        "url":url, "namespace":"shared", "write_protocol":"scoped-v2", "projects":{"demo":temp.path()}
+    })
+    .to_string();
+    std::fs::write(&config, &settings).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let invoke = |args: &[&str]| {
+            client(&config)
+                .current_dir(config.parent().unwrap())
+                .env("HARNESS_TOKEN", &token)
+                .env("CODEX_THREAD_ID", &thread)
+                .arg("--timings")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let run = |args: &[&str]| -> Value {
+            let output = invoke(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(stderr.contains("\"http_requests\":1"), "{stderr}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let task = "coding 核对重试策略";
+        let route = run(&["route", task]);
+        assert_eq!(route, run(&["route", "--scenario", task, "--content"]));
+        assert_eq!(route["route_outcome"], "auto");
+        assert_eq!(route["content"].as_array().unwrap().len(), 3);
+        let candidates = run(&["route", task, "--candidates-only"]);
+        assert_eq!(candidates["topic_candidates"][0]["topic_id"], "retries");
+        assert!(candidates.get("content").is_none());
+
+        let started = run(&["start", task, "--idempotency-key", "short-start"]);
+        assert_eq!(started["session_id"], format!("codex-{thread}"));
+        assert_eq!(started["memories"]["content"], route["content"]);
+        let retry = run(&[
+            "start",
+            "--agent",
+            "codex",
+            "--native-session-id",
+            &thread,
+            "--title",
+            task,
+            "--scenario",
+            task,
+            "--content",
+            "--idempotency-key",
+            "short-start",
+        ]);
+        assert_eq!(retry["idempotent"], true);
+        assert_eq!(retry["execution_group_id"], started["execution_group_id"]);
+        let conflict = invoke(&["start", task, "--project", "other"]);
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("409"));
+
+        let session = started["session_id"].as_str().unwrap();
+        let sha = started["workstream_sha256"].as_str().unwrap();
+        let group = started["execution_group_id"].as_str().unwrap();
+        let stale = invoke(&[
+            "finish",
+            "--session-id",
+            session,
+            "--sha",
+            &"0".repeat(64),
+            "--current",
+            "Done",
+        ]);
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("409"));
+        let finished = run(&[
+            "finish",
+            "--session-id",
+            session,
+            "--sha",
+            sha,
+            "--group",
+            group,
+            "--current",
+            "Done",
+            "--idempotency-key",
+            "short-finish",
+        ]);
+        assert_eq!(finished["memory_extraction"]["status"], "no_change");
+        assert_eq!(finished["execution_group_id"], group);
+        let input = config.with_file_name("result.json");
+        std::fs::write(&input, r#"{"current":"Done"}"#).unwrap();
+        let replay = run(&[
+            "finish",
+            "--session-id",
+            session,
+            "--expected-workstream-sha256",
+            sha,
+            "--execution-group-id",
+            group,
+            "--result-file",
+            input.to_str().unwrap(),
+            "--idempotency-key",
+            "short-finish",
+        ]);
+        assert_eq!(replay["idempotent"], true);
+
+        let manual = run(&[
+            "start",
+            "Another task",
+            "--agent",
+            "pi",
+            "--native-session-id",
+            "job",
+            "--scenario",
+            task,
+        ]);
+        assert_eq!(manual["session_id"], "pi-job");
+        assert_eq!(manual["memories"]["route_outcome"], "auto");
+        let empty = run(&["start", task, "--scenario", ""]);
+        assert_eq!(empty["memories"]["route_outcome"], "no-query");
+        let project_only = run(&["start", task, "--project-only"]);
+        assert_eq!(project_only["memories"], empty["memories"]);
+        let documents = project_only["memories"]["content"].as_array().unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0]["path"], "memory/project/demo.md");
+        assert!(project_only["handoff"]["session"]["content"].is_string());
+        let legacy = run(&[
+            "start",
+            "--agent",
+            "pi",
+            "--native-session-id",
+            "old",
+            "--title",
+            task,
+        ]);
+        assert_eq!(legacy["memories"]["route_outcome"], "no-query");
+        assert!(legacy["memories"].get("content").is_none());
+        assert_eq!(std::fs::read_to_string(config).unwrap(), settings);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[test]
+fn short_commands_reject_ambiguous_inputs_before_network_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("client.json");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let thread = uuid::Uuid::new_v4().to_string();
+    let invoke = |args: &[&str], native: Option<&str>| {
+        let mut command = client(&config);
+        if let Some(native) = native {
+            command.env("CODEX_THREAD_ID", native);
+        }
+        let output = command
+            .env("HARNESS_TOKEN", &token)
+            .args([
+                "--url",
+                &url,
+                "--namespace",
+                "shared",
+                "--agent-id",
+                "device",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for native in [
+        None,
+        Some("not-a-thread"),
+        Some("00000000-0000-0000-0000-000000000000"),
+    ] {
+        let error = invoke(&["start", "Task", "--project", "demo"], native);
+        assert!(error.contains("--agent and --native-session-id"));
+        assert!(!error.contains("not-a-thread"));
+    }
+    for args in [
+        vec!["route", "query", "--scenario", "different"],
+        vec!["start", "task", "--title", "different"],
+        vec!["start", "task", "--agent", "pi"],
+        vec!["start", "task", "--native-session-id", "job"],
+        vec!["start", "task", "--project-only", "--scenario", "topic"],
+        vec!["start", "--title", "task"],
+        vec!["finish", "--current", "done", "--result-file", "-"],
+        vec!["finish", "--current", "   "],
+        vec!["finish", "--current", "done", "--session-id", "pi-job"],
+        vec!["finish", "--current", "done", "--sha", "abc"],
+    ] {
+        let error = invoke(&args, Some(&thread));
+        assert!(!error.contains("Idempotency-Key"), "{error}");
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
@@ -118,6 +345,8 @@ async fn daily_skips_discovery_credentials_payloads_and_configuration_writes() {
         std::fs::write(&broken, "not JSON").unwrap();
         for args in [
             vec!["route", "--project", "daily"],
+            vec!["route", "query", "--project", "daily"],
+            vec!["start", "task", "--project", "daily"],
             vec![
                 "start",
                 "--project",
@@ -166,6 +395,8 @@ async fn daily_skips_discovery_credentials_payloads_and_configuration_writes() {
         std::fs::write(&config, &data).unwrap();
         for args in [
             vec!["route"],
+            vec!["route", "query"],
+            vec!["start", "task"],
             vec![
                 "start",
                 "--agent",
@@ -377,6 +608,9 @@ fn embedded_instructions_are_offline_read_only_and_do_not_expose_credentials() {
     assert_eq!(v["read_namespaces"], json!(["ns-device", "shared"]));
     let rules = v["instructions"].as_str().unwrap();
     assert!(rules.contains("--namespace shared finish --mode log"));
+    assert!(rules.contains("harness start '"));
+    assert!(rules.contains("--project-only"));
+    assert!(rules.contains("--current"));
     assert!(rules.contains("ns-device"));
     assert!(!rules.contains("{{"));
     assert!(!rules.contains("fixture-url-secret"));

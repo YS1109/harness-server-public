@@ -271,7 +271,8 @@ async fn oversized_document_has_actionable_error_and_leaves_head_unchanged() {
     let (status,error)=call(&service,TOKEN,"PUT","/v2/scoped/documents",json!({"path":"memory/project/demo.md","content":oversized,"expected_sha256":document::sha(&body)}),Some("too-large")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["error"]["details"]["limit"], 2000);
-    assert!(error["error"]["details"]["actual"].as_u64().unwrap() > 2000);
+    assert_eq!(error["error"]["details"]["actual"], 2002);
+    assert_eq!(error["error"]["details"]["reduce_by"], 2);
     assert_eq!(error["error"]["details"]["saved"], false);
     let (_, after) = call(
         &service,

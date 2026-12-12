@@ -1,0 +1,33 @@
+{
+  "version": "data-guard-neighbors-v1",
+  "cases": [
+    {"id":"inventory","project":"sample","query":"只想盘点设备","expected_topic":null,"required_topics":["items"]},
+    {"id":"dedup","project":"sample","query":"只对 CSV 去重，不查业务规则","expected_topic":null,"required_topics":["rows"]},
+    {"id":"count","project":"sample","query":"请仅统计色卡数量。","expected_topic":null,"required_topics":["items"]},
+    {"id":"aggregate","project":"sample","query":"我只需要汇总清单数据，不用看规则。","expected_topic":null,"required_topics":["rows"]},
+    {"id":"another-origin","project":"sample","query":"仅清点标签","expected_topic":null,"required_topics":["items"],"expected_namespace":"bench"},
+    {"id":"sort","project":"sample","query":"只对这份清单排序","expected_topic":null,"required_topics":["rows"]},
+    {"id":"clean","project":"sample","query":"只清洗这批批注数据","expected_topic":null,"required_topics":["notes"]},
+    {"id":"lowercase","project":"sample","query":"只做 csv 去重。","expected_topic":null,"required_topics":["rows"]},
+
+    {"id":"explicit","project":"sample","query":"只想盘点设备","topic":"items","expected_topic":"items","expected_namespace":"bench"},
+    {"id":"fix","project":"sample","query":"只想盘点设备，顺便改代码","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"explain","project":"sample","query":"只对 CSV 去重，还要解释业务规则","expected_topic":"rows"},
+    {"id":"joined","project":"sample","query":"只想盘点设备并解释规则","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"feature","project":"sample","query":"只开发统计色卡数量的功能","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"feature-object","project":"sample","query":"只做 CSV 去重功能","expected_topic":"rows"},
+    {"id":"implementation","project":"sample","query":"只想盘点设备的实现逻辑","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"code-object","project":"sample","query":"仅统计标签代码的行数","expected_topic":"items","expected_namespace":"bench"},
+    {"id":"rule-object","project":"sample","query":"只汇总清单的业务规则","expected_topic":"rows"},
+    {"id":"no-exclusivity","project":"sample","query":"盘点设备时按什么口径计算？","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"negated-limit","project":"sample","query":"不只是盘点设备，还要核对规则","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"negated-action","project":"sample","query":"不要只对 CSV 去重，解释清单规则","expected_topic":"rows"},
+    {"id":"background","project":"sample","query":"只清点标签只是背景，解释设备规则","expected_topic":"items","expected_namespace":"shared"},
+    {"id":"exception","project":"sample","query":"只想盘点设备，不查业务规则但要修复程序","expected_topic":"items","expected_namespace":"shared"},
+
+    {"id":"tie","project":"sample","query":"只想盘点样本","expected_topic":null,"required_topics":["items"]},
+    {"id":"no-match","project":"sample","query":"只想盘点信封","expected_topic":null},
+    {"id":"negation","project":"sample","query":"不要只想盘点设备","expected_topic":null,"required_topics":["items"]},
+    {"id":"example","project":"sample","query":"只对 CSV 去重仅作示例","expected_topic":null,"required_topics":["rows"]}
+  ]
+}

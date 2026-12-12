@@ -27,6 +27,20 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  routing-lab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check optional offline experiment without service dependencies
+        run: cargo clippy --locked --no-default-features --features routing-lab --lib --bin harness-routing-lab --test routing_lab -- -D warnings
+      - name: Test experiment contracts and frozen fixture denominators
+        run: cargo test --locked --no-default-features --features routing-lab --lib --test routing_lab
+
   docker:
     runs-on: ubuntu-24.04
     steps:

@@ -25,7 +25,7 @@ pub enum Error {
         expected: String,
         actual: serde_json::Value,
     },
-    #[error("{kind}正文超过{limit}字（实际{actual}字）；请精简后重新提交，未保存")]
+    #[error("{kind}正文超过{limit}{unit}（实际{actual}{unit}）；请精简后重新提交，未保存", unit = budget_units(.kind).1)]
     Budget {
         kind: String,
         path: String,
@@ -45,6 +45,14 @@ pub fn invalid(message: impl Into<String>) -> Error {
 }
 pub fn conflict(message: impl Into<String>) -> Error {
     Error::Conflict(message.into())
+}
+
+fn budget_units(kind: &str) -> (&'static str, &'static str) {
+    if kind == "log" {
+        ("bytes", "字节")
+    } else {
+        ("characters", "字")
+    }
 }
 
 impl Error {
@@ -81,7 +89,7 @@ impl Error {
                 actual,
                 limit,
             } => {
-                serde_json::json!({"field":"body","kind":kind,"path":path,"actual":actual,"limit":limit,"unit":"characters","saved":false,"retry":"精简正文后以新幂等键提交；不自动截断"})
+                serde_json::json!({"field":"body","kind":kind,"path":path,"actual":actual,"limit":limit,"unit":budget_units(kind).0,"reduce_by":actual.saturating_sub(*limit),"saved":false,"retry":"精简正文后以新幂等键提交；不自动截断"})
             }
             Self::Storage(_) => {
                 serde_json::json!({"saved":null,"retry":"结果未确认；同一正文和首次幂等键重试"})
