@@ -56,7 +56,9 @@ macOS 包没有 Developer ID 签名或公证。若系统阻止运行，核验来
 
 将 `client.example.json` 复制到用户配置目录并填入真实项目 ID / 根目录。Unix 默认 `~/.config/harness-server/client.json`（设了 `XDG_CONFIG_HOME` 则用它）；Windows 默认 `%APPDATA%\harness-server\client.json`。已有配置需合并备份；模板路径不能原样当成实际项目。
 
-默认连接 `http://localhost:8080`；访问云端必须改用实际 HTTPS 地址。客户端所在机器的 localhost 不指向另一台云机。设备 token 通过服务端已认可的 `HARNESS_TOKEN` 环境变量注入，JSON 不存 token 值。
+新设备可从管理后台「添加设备」生成一次性接入码，在目标账号终端运行 `harness pair`，按提示隐藏粘贴，再用 `harness doctor` 验证。接入码包含地址和租户，有效期 10 分钟，不要发给 AI 或写到命令历史。配置和旁边的 `.device` 私有凭据文件不要共享。已有配置请为新身份使用独立的 `--config` 路径。
+
+旧服务或静态身份：默认连接 `http://localhost:8080`；访问云端必须改用实际 HTTPS 地址。客户端所在机器的 localhost 不指向另一台云机。静态 token 通过服务端已认可的 `HARNESS_TOKEN` 环境变量注入，JSON 不存 token 值。
 
 ```sh
 harness setup

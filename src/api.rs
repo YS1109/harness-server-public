@@ -29,6 +29,7 @@ pub(crate) struct App {
     pub(crate) principals: Arc<Vec<Principal>>,
     pub(crate) admin_hash: Option<String>,
     pub(crate) admin_sessions: Arc<crate::admin_session::AdminSessions>,
+    pub(crate) pairings: Arc<Mutex<crate::pairing::Pairings>>,
     pub(crate) metrics: Arc<crate::metrics::Ledger>,
     pub(crate) capacity: Arc<crate::admin::StorageCache>,
 }
@@ -112,6 +113,25 @@ pub(crate) fn router_with_admin_sessions(
             Ok(hash)
         })
         .transpose()?;
+    for (id, hash) in store.device_hashes() {
+        if !registry::agent_by_id(&store.state.documents, Some(id))?.paired
+            || admin_hash.as_ref() == Some(hash)
+            || principals.iter().any(|p| &p.token == hash)
+        {
+            return Err(invalid("设备凭据与管理目录或部署凭据冲突"));
+        }
+    }
+    for p in &principals {
+        if let Some(id) = &p.agent_id
+            && store
+                .state
+                .documents
+                .contains_key(&format!("control/agents/{id}.md"))
+            && registry::agent(&store.state.documents, p)?.paired
+        {
+            return Err(invalid("静态身份不能覆盖配对设备"));
+        }
+    }
     registry::initialize(
         &mut store,
         &principals,
@@ -123,10 +143,15 @@ pub(crate) fn router_with_admin_sessions(
         principals: Arc::new(principals),
         admin_hash,
         admin_sessions: Arc::new(admin_sessions),
+        pairings: Arc::new(Mutex::new(crate::pairing::Pairings::new()?)),
         metrics: Arc::new(ledger),
         capacity: Arc::new(crate::admin::StorageCache::default()),
     };
     let admin = crate::admin::router(app.clone());
+    let pair = Router::new()
+        .route("/v1/pair", post(crate::pairing::redeem))
+        .layer(DefaultBodyLimit::max(1024))
+        .with_state(app.clone());
     let private = Router::new()
         .route("/v2/scoped/start", post(start))
         .route("/v2/scoped/finish", post(finish))
@@ -171,6 +196,7 @@ pub(crate) fn router_with_admin_sessions(
     Ok(Router::new()
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .merge(private)
+        .merge(pair)
         .merge(admin)
         .layer(middleware::from_fn(reject_unhandled_tenant)))
 }
@@ -201,10 +227,27 @@ async fn authenticate(State(app): State<App>, mut req: Request<Body>, next: Next
                 .transpose()
         };
         let id = read_header("X-Harness-Agent-Id")?;
-        let principal = auth::principal(&app.principals, bearer, id)?
-            .ok_or_else(|| Error::Forbidden("需要有效设备凭据".into()))?;
+        let principal = auth::principal(&app.principals, bearer, id)?;
+        let unauthorized = || Error::Forbidden("需要有效设备凭据".into());
+        if principal.is_none() && !(bearer.starts_with("hd1_") && bearer.len() == 68) {
+            return Err(unauthorized());
+        }
         let store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
-        let policy = registry::agent(&store.state.documents, principal)?;
+        let agent_id = match principal {
+            Some(p) => p.agent_id.clone(),
+            None => {
+                let device = auth::device_identity(store.device_hashes(), bearer)
+                    .ok_or_else(unauthorized)?;
+                if id.is_some_and(|id| id != device) {
+                    return Err(Error::Forbidden("agent_id与配对设备不一致".into()));
+                }
+                Some(device.into())
+            }
+        };
+        let policy = registry::agent_by_id(&store.state.documents, agent_id.as_deref())?;
+        // A device is always a named identity, even if a caller omits the optional
+        // header. Never let it read legacy shared idempotency receipts.
+        let identified = id.is_some() || policy.paired;
         let requested = read_header("X-Harness-Namespace")?;
         let ns = requested
             .map(str::to_owned)
@@ -244,11 +287,11 @@ async fn authenticate(State(app): State<App>, mut req: Request<Body>, next: Next
                 .map(crate::metrics::Purpose::parse)
                 .transpose()?,
             protocol: if scoped_v2 { "scoped-v2" } else { "v1" }.into(),
-            agent_id: principal.agent_id.clone(),
+            agent_id,
             namespace: ns.clone(),
             namespace_explicit: requested.is_some(),
-            agent_header: id.is_some(),
-            legacy_shared: ns == "shared" && id.is_none(),
+            agent_header: identified,
+            legacy_shared: ns == "shared" && !identified,
             inherit_shared: policy.read_namespaces.iter().any(|s| s == "shared"),
             read_namespaces: scopes,
         };
@@ -293,12 +336,14 @@ async fn discovery(
     Extension(access): Extension<Access>,
 ) -> Result<Json<Value>> {
     let store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
-    let p = app
-        .principals
-        .iter()
-        .find(|p| p.agent_id == access.agent_id)
-        .ok_or_else(|| Error::Forbidden("身份未注册".into()))?;
-    Ok(Json(registry::discovery(&store.state.documents, p)?))
+    let id = access.agent_id.as_deref();
+    if let Some(id) = id
+        && !store.device_hashes().contains_key(id)
+        && !app.principals.iter().any(|p| p.agent_id == access.agent_id)
+    {
+        return Err(Error::Forbidden("设备已撤销".into()));
+    }
+    Ok(Json(registry::catalog(&store.state.documents, id)?))
 }
 async fn execute(
     app: App,
@@ -317,8 +362,7 @@ async fn execute(
             let operation_started=Instant::now();
             let result=(|| {
             if matches!(command,"start"|"finish"|"abort") && !access.namespace_explicit {
-                let principal=app.principals.iter().find(|p|p.agent_id==access.agent_id).ok_or_else(||Error::Forbidden("身份不存在".into()))?;
-                let policy=registry::agent(&store.state.documents,principal)?;
+                let policy=registry::agent_by_id(&store.state.documents,access.agent_id.as_deref())?;
                 let session_id=if command=="start" {format!("{}-{}",value["agent"].as_str().unwrap_or(""),value["native_session_id"].as_str().unwrap_or(""))}else{value["session_id"].as_str().unwrap_or("").into()};let id=session_id.as_str();let mut locations=vec![];
                 for ns in &policy.read_namespaces {
                     if crate::document::find(&namespace::view(&store.state.documents,ns,false),"session_id",id)?.is_some() {locations.push(ns.clone());}
@@ -383,8 +427,7 @@ async fn execute(
                     }
                     if command=="start" && !access.legacy_shared && store.state.receipts.get(&scoped_key).is_none_or(|r|r.hash!=crate::document::sha(&request.to_string())) {request["read_namespaces"]=json!(access.read_namespaces);}
                     if let Some(receipt)=store.state.receipts.get(&scoped_key) {
-                        let principal=app.principals.iter().find(|p|p.agent_id==access.agent_id).ok_or_else(||Error::Forbidden("身份不存在".into()))?;
-                        let policy=registry::agent(&store.state.documents,principal)?;
+                        let policy=registry::agent_by_id(&store.state.documents,access.agent_id.as_deref())?;
                         fn visible(value:&Value,allowed:&[String])->bool {match value {Value::Object(o)=>o.get("namespace").and_then(Value::as_str).is_none_or(|ns|allowed.iter().any(|s|s==ns)) && o.get("read_namespaces").and_then(Value::as_array).is_none_or(|scopes|scopes.iter().all(|ns|ns.as_str().is_some_and(|ns|allowed.iter().any(|s|s==ns)))) && o.values().all(|v|visible(v,allowed)),Value::Array(a)=>a.iter().all(|v|visible(v,allowed)),_=>true}}
                         if !visible(&receipt.response,&policy.read_namespaces) {return Err(Error::Forbidden("原请求包含已撤销空间；拒绝重放历史内容".into()));}
                     }

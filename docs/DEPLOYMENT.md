@@ -1,6 +1,6 @@
 # Harness 部署与使用
 
-适用于Rust原生`harness-server` / `harness`；当前源码0.6.3。Linux服务器使用Docker Engine + Compose v2；macOS本地使用Docker Desktop + Compose v2。直接编译需要Rust1.88或更高版本及完整源码中的`Cargo.lock`。以下Linux路径为示例，须替换为实际路径。
+适用于Rust原生`harness-server` / `harness`；当前源码0.7.0。Linux服务器使用Docker Engine + Compose v2；macOS本地使用Docker Desktop + Compose v2。直接编译需要Rust1.88或更高版本及完整源码中的`Cargo.lock`。以下Linux路径为示例，须替换为实际路径。
 
 默认本地域名为 `localhost`，客户端未配置地址时连接 `http://localhost:8080`。AI 引导配置见 [AI-SETUP.md](AI-SETUP.md)。下面是源码构建入口；首次成功发布 GHCR 镜像后，也可使用 [compose.image.yaml](../compose.image.yaml) 直接拉取部署，步骤见 [IMAGES.md](IMAGES.md)。
 
@@ -38,6 +38,8 @@ harness-server --data-dir /data serve --bind 0.0.0.0:8080
 宿主机只绑定 `127.0.0.1:8080`。`/healthz` 是公开 liveness，Docker HEALTHCHECK 调用它；它不证明凭据有效、存储可写或 v1 业务可用。另用携带 Bearer token 的 `/v1/health` 或 CLI `health` 检查鉴权接口。Docker unhealthy 状态本身不会触发 Compose 自动重启；`restart: unless-stopped` 针对容器进程退出。
 
 ### 多设备 token
+
+已启用管理登录且两端均支持配对时，新增设备推荐从后台 **添加设备**，在目标机器运行 `harness pair`，不需要改环境或重启。下文是静态凭据的兼容方式。反向代理需要转发 `/admin/api/pairings` 及其子路径、`/v1/pair`（多租户为 `/v3/tenant/v1/pair`），不要记录请求或响应正文。详见[配对指南](AGENT-NAMESPACES.md#一次性配对新设备)。
 
 默认 Compose 使用单个 `HARNESS_TOKEN`，至少 32 字符。服务也支持用 `HARNESS_TOKENS_JSON` 替代单 token：它是 JSON 对象 `{device_id: token}`，每个 token 都应至少 32 字符。下面仅为结构展示，不可原样部署：
 
@@ -172,7 +174,7 @@ v1 不支持旧 Python 的全部 flags/fields，请求中的未知字段会明�
 
 ## 5. HTTP 写入、幂等与并发
 
-所有 `/v1/*` 请求带 `Authorization: Bearer <token>`；所有写请求带 `Idempotency-Key`。写接口是 POST `/v1/start`、`/v1/finish`、`/v1/abort` 和 PUT `/v1/documents`；POST `/v1/route` 是只读接口，无需幂等键。直接调用 JSON 接口须带 `Content-Type: application/json`，请求体上限 1 MiB。
+除一次性接入码兑换外，`/v1/*` 请求带 `Authorization: Bearer <token>`；业务写请求带 `Idempotency-Key`。写接口包括 POST `/v1/start`、`/v1/finish`、`/v1/abort` 和 PUT `/v1/documents`；POST `/v1/route` 是只读接口，无需幂等键。直接调用 JSON 接口须带 `Content-Type: application/json`，业务请求体上限 1 MiB，接入码兑换上限 1 KiB。
 
 HTTP `finish` 与 CLI 结果文件不同，HTTP 必须把结果放在 `result` 对象内。例如保存为 `/tmp/finish-request.json`：
 

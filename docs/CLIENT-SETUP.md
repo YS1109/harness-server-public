@@ -1,8 +1,16 @@
 # Client default spaces and tenant selection
 
+For a new device use **Add device** in the trusted admin console, then run
+`harness pair` and paste the one-use code at the hidden prompt within ten minutes.
+Pairing saves the selected identity, service, tenant and defaults in a new config.
+Use a separate unused `--config` path for another identity. The adjacent `.device`
+file contains a private credential (Unix mode 0600; Windows per-user DPAPI).
+Do not share it. No environment token is required. See the
+[pairing and revocation guide](AGENT-NAMESPACES.md#一次性配对新设备).
+
 `harness setup` and `harness connect` discover the authorized server catalog with
-one `GET /v1/namespaces`. They never create spaces or grant permissions. Credentials
-remain in the configured token environment variable.
+one `GET /v1/namespaces`. They never create spaces or grant permissions. Static
+credentials remain in the configured token environment variable.
 
 ```sh
 harness --config /path/to/client.json --url https://harness.example setup

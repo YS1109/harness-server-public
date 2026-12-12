@@ -99,6 +99,14 @@ Selecting another tenant cannot carry authority from a different application.
 Browser session cookies and login throttling belong to the selected tenant;
 restarting the service invalidates browser sessions.
 
+Device enrollment uses the same tenant boundary. A signed-in administrator
+creates a short-lived code in **Add device**. `harness pair` sends the code
+to `POST /v3/tenant/v1/pair` with that tenant's header, not a pre-existing
+Bearer or cookie, and checks the tenant acknowledgement. Codes cannot be
+redeemed in another tenant. Restarting invalidates pending codes, not enrolled
+devices. Restoring an online backup requires pairing devices again: the archive
+excludes device verifiers. Do not assign a paired device ID to a static principal.
+
 Missing selectors and syntactically valid unknown selectors return the same
 generic `404` without listing or echoing tenant IDs. Malformed or repeated headers
 return a generic `400`. There is no default tenant. Top-level JSON selector

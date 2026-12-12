@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Admin console contracts
+        run: node --test tools/test_console.cjs
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
@@ -96,3 +98,5 @@ jobs:
         run: cargo check --locked --bin harness
       - name: Verify Windows identity initialization
         run: cargo test --locked --test client initialization_persists_custom_or_generated_identity_without_credentials
+      - name: Verify device pairing and Windows credential protection
+        run: cargo test --locked --test client_pair

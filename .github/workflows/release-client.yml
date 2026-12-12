@@ -146,7 +146,7 @@ jobs:
             cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
           Prebuilt `harness` HTTP clients for macOS (Apple Silicon / Intel), Linux (ARM64 / x64) and Windows (x64). No Rust installation required.
 
-          Extract the archive for your OS and architecture, verify it against `SHA256SUMS`, then follow the bundled `INSTALL.md`. Configure your service URL and inject the service's token before running `harness health`.
+          Verify the archive for your OS and architecture against `SHA256SUMS`, extract it, then follow the bundled `INSTALL.md`. With a v0.7.0+ server, add a device in `/admin`, run `harness pair` and paste the single-use code at the hidden prompt. Existing static credentials still work. Check the connection with `harness doctor`.
 
           Linux requires glibc 2.35 or newer; macOS deployment target is 11.0 (tested on the build runners); Windows is built with the static MSVC runtime and tested on Windows Server 2022. macOS packages are not Developer ID signed or notarized. These packages contain the client only; deploy the service separately using the GHCR image.
           NOTES

@@ -15,6 +15,8 @@ backup.json
 **/harness-client.json
 **/client.json
 **/*.local.json
+**/*.device
+**/.devices.json
 .DS_Store
 **/.DS_Store
 .idea

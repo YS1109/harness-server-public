@@ -7,6 +7,8 @@
   const documentStatuses = ['ACTIVE', 'ARCHIVED', 'IDLE', 'RUNNING', 'WAITING_USER', 'COMPLETED'];
   const state = { authenticated: false, tenant: '', reauth: false, resumeDialog: null, epoch: 0, overview: null, namespace: null, view: 'runtime', tab: 'content', offset: 0, kind: '', project: '', query: '', status: '', sort: 'path', total: 0, remaining: 0, documentsBusy: false, documentSequence: 0, previewSequence: 0, overviewSequence: 0, runtimeSequence: 0, browseSequence: 0, browseBusy: false, browseOffset: 0, browseRemaining: 0, browseFilters: null, browsePages: {}, runtimeCache: new Map(), runtimeDisplayed: null, storageReport: null, storageSequence: 0, routingCache: new Map(), pending: null, mutationBusy: false, fresh: false, editor: null, dirty: false };
   Object.assign(state, { knowledgeOffset: 0, knowledgeRemaining: 0, knowledgeSequence: 0, knowledgeBusy: false, documentSequenceEdit: 0, diagnosisSequence: 0, templateSequence: 0, template: null, previewData: null });
+  Object.assign(state, { accessId: null, accessReads: [], copySequence: 0, accessStale: false, pairing: null, pairingTarget: null });
+  const pairingsPath = '/admin/api/pairings';
   const controllers = new Set();
   const readControllers = new Map();
 
@@ -69,14 +71,17 @@
         const error = new Error('');
         error.status = response.status;
         try {
-          const data = await response.json();
-          const message = typeof data.error === 'string' ? data.error : data.error?.message || data.message;
-          if (typeof message === 'string' && response.status !== 401 && path !== '/admin/api/login') error.message = message.slice(0, 500);
+          if (!options.pairing && response.status !== 401 && path !== '/admin/api/login') {
+            const data = await response.json();
+            const message = typeof data.error === 'string' ? data.error : data.error?.message || data.message;
+            if (typeof message === 'string') error.message = message.slice(0, 500);
+          }
         } catch { /* The HTTP status still gives a definite failure. */ }
+        if (epoch !== state.epoch || controller.signal.aborted) throw new Error('请求已取消');
         if (response.status === 401 && state.authenticated && path !== '/admin/api/login') requireLogin();
+        if (response.status === 403 && state.pairing) closePairing();
         throw error;
       }
-      // A successful mutation needs no response body. Refresh is a separate read.
       if (options.body !== undefined && !options.readBody) return null;
       const data = await response.json();
       if (epoch !== state.epoch || controller.signal.aborted) throw new Error('请求已取消');
@@ -90,16 +95,26 @@
   function updateControls() {
     const blocked = !state.authenticated || !state.fresh || state.mutationBusy || !!state.pending;
     $('create-namespace').disabled = blocked;
+    $('access-create').disabled = blocked;
+    const pairingBlocked = blocked || state.accessStale || !pairingEnabled();
+    $('runtime-pair').disabled = $('access-pair').disabled = pairingBlocked;
+    $('pairing-submit').disabled = pairingBlocked || !$('pairing-default-write').value;
+    $('pairing-done').disabled = state.mutationBusy;
+    $('access-revoke').disabled = pairingBlocked || $('access-revoke').hidden;
+    $('pairing-list').querySelectorAll('button').forEach((node) => { node.disabled = pairingBlocked; });
+    $('member-grant').disabled = blocked || !$('member-agent').value;
+    $('grant-apply').disabled = blocked || !$('grant-target').value;
     $('edit-namespace').disabled = blocked;
     $('refresh').disabled = state.mutationBusy;
     $('namespace-save').disabled = blocked;
-    $('agent-save').disabled = blocked;
+    $('agent-save').disabled = blocked || !canEditAgent(agents().find((agent) => agent.id === state.editor?.id));
     $('document-content').disabled = state.mutationBusy || !!state.pending;
     $('document-preview').disabled = blocked || state.editor?.type !== 'document' || !!state.editor?.busy || !!state.editor?.conflict;
     $('document-save').disabled = blocked || !state.editor?.validated || !!state.editor?.busy || !!state.editor?.conflict;
     $('document-read-latest').disabled = state.mutationBusy || !!state.pending || !!state.editor?.busy;
     $('document-use-latest').disabled = state.mutationBusy || !!state.pending || !state.editor?.latest;
     document.querySelectorAll('[data-edit-agent]').forEach((node) => { node.disabled = blocked; });
+    $('access-edit').disabled = blocked || $('access-edit').hidden;
     ['namespace-form', 'agent-form'].forEach((id) => {
       $(id).querySelectorAll('input, textarea, select').forEach((node) => {
         node.disabled = blocked || node.dataset.locked === 'true';
@@ -109,6 +124,8 @@
     $('retry-mutation').disabled = state.mutationBusy;
     $('abandon-mutation').disabled = state.mutationBusy;
     $('pending-description').textContent = state.pending ? state.pending.label : '';
+    if (state.view === 'agents') updateAccessCommand();
+    else clearAccessOutput();
   }
   function dirty(value = true) {
     state.dirty = value;
@@ -126,6 +143,7 @@
     $('namespace-form').reset();
     $('agent-form').reset();
     $('agent-grants').replaceChildren();
+    $('grant-target').replaceChildren();
     $('agent-default-write').replaceChildren();
     $('namespace-form-error').textContent = '';
     $('agent-form-error').textContent = '';
@@ -140,6 +158,7 @@
     const row = element('tr'); row.append(cell); body.append(row);
   }
   function renderNavigation() {
+    $('space-count').textContent = namespaces().length;
     const query = $('namespace-search').value.trim().toLocaleLowerCase();
     const nav = $('namespace-list'); nav.replaceChildren();
     const matches = namespaces().filter((n) => `${n.name} ${n.id}`.toLocaleLowerCase().includes(query));
@@ -149,7 +168,11 @@
       if (active) node.setAttribute('aria-current', 'page');
       node.append(element('span', namespace.id === 'shared' ? '共' : '空', 'namespace-icon'));
       const label = element('span');
-      label.append(element('strong', namespace.name), element('small', `${namespace.id}${namespace.status === 'ARCHIVED' ? ' · 已归档' : ''}`));
+      label.append(element('strong', namespace.name));
+      node.title = namespace.id;
+      if (namespace.status === 'ARCHIVED' || namespace.id === 'shared' || namespaces().some((n) => n.id !== namespace.id && n.name === namespace.name)) {
+        label.append(element('small', `${namespace.id === 'shared' ? 'shared' : namespace.id.slice(-8)}${namespace.status === 'ARCHIVED' ? ' · 已归档' : ''}`));
+      }
       node.append(label); nav.append(node);
     }
     if (!matches.length) nav.append(element('p', query ? '没有匹配的空间' : '暂无空间', 'hint'));
@@ -191,16 +214,24 @@
   }
   function renderMembers(namespace) {
     const body = $('members-body'); body.replaceChildren();
+    const picker = $('member-agent'); picker.replaceChildren();
+    appendOption(picker, '', '选择要授权的 Agent');
+    for (const agent of agents()) {
+      if (!canEditAgent(agent) || !agent.credential_configured || list(agent.read_namespaces).includes(namespace.id)) continue;
+      appendOption(picker, agent.id, agent.name === agent.id ? agent.id : `${agent.name} · ${agent.id}`);
+    }
+    $('member-setup').hidden = picker.options.length === 1 || namespace.status !== 'ACTIVE';
     for (const member of list(namespace.members)) {
       const row = element('tr');
       const identity = element('td'); identity.append(element('span', member.name || member.id), element('span', member.id, 'hint mono'));
       const action = element('td');
       const agent = agents().find((a) => a.id === member.id);
-      action.append(agent ? agentEditButton(agent) : element('span', '由部署配置管理', 'hint'));
-      row.append(identity, element('td', member.read ? '允许' : '—'), element('td', member.write ? '允许' : '—'), action);
+      action.append(canEditAgent(agent) ? agentEditButton(agent) : element('span', agent ? '已撤销' : '由部署配置管理', 'hint'));
+      const revoked = agent?.device_status === 'revoked';
+      row.append(identity, element('td', member.read && !revoked ? '允许' : '—'), element('td', member.write && !revoked ? namespace.status === 'ARCHIVED' ? '归档暂停' : '允许' : '—'), action);
       body.append(row);
     }
-    if (!body.children.length) emptyRow(body, 4, '该空间暂无授权成员，请在 Agent 管理中配置。');
+    if (!body.children.length) emptyRow(body, 4, '该空间暂无授权成员，请在「Agent 接入」中配置。');
   }
   function renderAudit(namespace) {
     const wrap = element('div', undefined, 'table-wrap');
@@ -219,30 +250,369 @@
     if (!records.length) emptyRow(body, 4, '暂无操作记录');
     table.append(body); wrap.append(table); $('audit-table').replaceChildren(wrap);
   }
-  function renderAgents() {
-    $('agent-count').textContent = `${agents().length} 个已注册 Agent`;
+  // The console only prepares CLI arguments. The client verifies live grants before saving.
+  const slug = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/.test(value);
+  function loopbackOrigin(origin) {
+    return /^https?:\/\/(?:localhost|127(?:\.[0-9]{1,3}){3}|\[::1\])(?::[0-9]+)?$/.test(origin);
+  }
+  function safeOrigin(origin) {
+    return /^https:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]+)?$/.test(origin) || loopbackOrigin(origin);
+  }
+  function canEditAgent(agent) {
+    return !!agent && agent.id !== '@legacy' && (agent.device_status === undefined || agent.device_status === 'active');
+  }
+  function accessProfiles() {
+    const profiles = agents().slice();
+    // No registered identities is not proof of legacy access. Require an explicit server flag.
+    if (state.overview?.legacy_shared === true) profiles.push({
+      id: '@legacy', name: '旧版共享凭据', credential_configured: true,
+      read_namespaces: ['shared'], write_namespaces: ['shared'],
+      default_read_namespaces: ['shared'], default_write_namespace: 'shared',
+    });
+    return profiles;
+  }
+  function accessInfo(agent) {
+    const reads = list(agent.read_namespaces).map((id) => namespaces().find((s) => s.id === id)).filter(Boolean);
+    const writes = reads.filter((s) => s.status === 'ACTIVE' && list(agent.write_namespaces).includes(s.id));
+    const selected = writes.find((s) => s.id === agent.default_write_namespace);
+    const info = { reads, writes, selected, ready: false };
+    if (agent.device_status === 'active') return { ...info, label: '已配对', issue: '设备已配对，可编辑空间权限。在目标终端运行 harness doctor 检查连接。' };
+    if (agent.device_status !== undefined) return { ...info, label: '已撤销', issue: '设备已撤销，原凭据已失效。如需再次接入，请重新添加设备。' };
+    if (agent.credential_configured !== true) return { ...info, label: '缺少凭据', issue: '此身份没有可确认的凭据绑定。请在服务部署配置中绑定凭据，重启服务后刷新。' };
+    if (!reads.length) return { ...info, label: '待授权', issue: '还没有空间授权。点击「编辑权限」，选择工作空间并填入权限表，确认后保存。' };
+    if (!writes.length) return { ...info, label: '仅可读取', issue: '没有可写的在用空间。只读用途可保留现状；要保存交接，请先授权一个未归档的写入空间。' };
+    if (agent.default_write_namespace && !selected) return { ...info, label: '默认空间不可写', issue: '原默认空间已归档或不可写。请明确选择其他空间，或编辑权限修正服务默认值。' };
+    return { ...info, ready: true, label: selected || writes.length === 1 ? '可接入' : '需选写入空间' };
+  }
+  function spaceLabel(space) {
+    const duplicate = namespaces().some((s) => s.id !== space.id && s.name === space.name);
+    return `${space.name}${duplicate ? ` · ${space.id}` : ''}${space.status === 'ARCHIVED' ? '（已归档）' : ''}`;
+  }
+  function appendOption(select, value, label) {
+    const option = element('option', label); option.value = value; select.append(option);
+  }
+  function renderRoster() {
+    const profiles = accessProfiles();
+    const query = $('agent-search').value.trim().toLowerCase();
     const grid = $('agents-list'); grid.replaceChildren();
-    for (const agent of agents()) {
-      const card = element('article', undefined, 'agent-card');
-      card.append(element('h2', agent.name || agent.id), element('code', agent.id));
-      const details = element('dl');
-      [['读取空间', names(agent.read_namespaces)], ['写入空间', names(agent.write_namespaces)], ['默认读取', names(agent.default_read_namespaces)], ['默认写入', agent.default_write_namespace ? names([agent.default_write_namespace]) : '未设置']].forEach(([label, value]) => {
-        details.append(element('dt', label), element('dd', value));
-      });
-      card.append(details, agentEditButton(agent)); grid.append(card);
+    let activeVisible = false;
+    for (const agent of profiles) {
+      const info = accessInfo(agent);
+      if (![agent.name, agent.id, ...info.reads.flatMap((s) => [s.name, s.id])].join(' ').toLowerCase().includes(query)) continue;
+      if (agent.id === state.accessId) activeVisible = true;
+      const row = button('', () => { state.pairingTarget = null; selectAgent(agent.id); }, 'agent-row');
+      row.setAttribute('aria-pressed', String(agent.id === state.accessId));
+      row.append(element('strong', agent.name || agent.id), element('span', info.label, `agent-state${info.ready || agent.device_status === 'active' ? '' : ' attention'}`));
+      if (agent.name !== agent.id && agent.id !== '@legacy') row.append(element('code', agent.id));
+      grid.append(row);
     }
-    if (!agents().length) grid.append(element('p', '尚无凭据绑定的 Agent，请通过部署配置注册。', 'empty-state'));
-    $('limits-text').textContent = JSON.stringify(state.overview?.limits ?? {}, null, 2);
+    $('agent-count').textContent = `${grid.children.length} / ${profiles.length}`;
+    $('access-detail').hidden = !!query && !activeVisible;
+    $('access-pick').hidden = !$('access-detail').hidden;
+    if (!grid.children.length) grid.append(element('p', query ? '没有匹配的身份，请调整搜索条件。' : '暂无可用身份', 'hint'));
+  }
+  function renderAgents() {
+    const profiles = accessProfiles();
+    const ready = profiles.filter((a) => accessInfo(a).ready).length;
+    const enabled = pairingEnabled();
+    $('runtime-pair').hidden = $('access-pair').hidden = !enabled;
+    $('runtime-access').classList.toggle('primary', !enabled);
+    $('access-intro').textContent = enabled ? '添加设备后，在目标终端配对。配对完成后刷新查看状态。' : '选一个身份，确认读写空间，再到目标设备运行命令。';
+    const summary = enabled ? `${profiles.filter((agent) => agent.device_status === 'active').length} 台已配对 · ${pendingPairings().length} 台待配对` : `${ready} 个可接入`;
+    $('access-summary').textContent = `${namespaces().length} 个知识空间 · ${profiles.length} 个身份 · ${summary}`;
+    renderPairings();
+    const limits = state.overview?.limits || {};
+    $('limits-text').textContent = [
+      `文档上限 ${number(limits.documents, ' 篇')}`,
+      `内容上限 ${typeof limits.bytes === 'number' ? number(limits.bytes / 1048576, ' MiB') : '未返回'}`,
+      `同时检索 ${number(limits.route_namespaces, ' 个空间')}`,
+      `显示最近 ${number(limits.audit_visible, ' 条审计')}`,
+    ].join(' · ');
+    const paired = profiles.find((agent) => agent.id === state.pairingTarget && agent.device_status === 'active');
+    if (!pendingPairings().some((device) => device.id === state.pairingTarget)) state.pairingTarget = null;
+    const current = paired || profiles.find((a) => a.id === state.accessId) ||
+      profiles.find((agent) => agent.device_status === 'active' || accessInfo(agent).ready) || profiles[0];
+    selectAgent(current?.id ?? null);
+  }
+  function selectAgent(id) {
+    state.accessId = id;
+    renderRoster();
+    const agent = accessProfiles().find((a) => a.id === id);
+    const info = agent && accessInfo(agent);
+    $('access-name').textContent = agent?.name || id || (pairingEnabled() ? '添加第一台设备' : '先注册 Agent 身份');
+    $('access-id').textContent = !agent || id === '@legacy' || id === agent.name ? '' : id;
+    $('access-edit').hidden = !canEditAgent(agent);
+    $('access-revoke').hidden = !pairingEnabled() || agent?.device_status !== 'active';
+    $('access-token-help').hidden = agent?.device_status !== undefined || (!agent && pairingEnabled());
+    $('access-grants').hidden = !agent; $('access-grants').open = false;
+    const grants = $('access-grant-values'); grants.replaceChildren();
+    if (agent) {
+      for (const [label, ids] of [
+        ['读取授权', agent.read_namespaces], ['写入授权', agent.write_namespaces],
+        ['默认读取', agent.default_read_namespaces], ['默认写入', agent.default_write_namespace ? [agent.default_write_namespace] : []],
+      ]) {
+        const values = list(ids).map((ns) => namespaces().find((s) => s.id === ns)).filter(Boolean);
+        grants.append(element('dt', label), element('dd', values.map(spaceLabel).join('、') || '未设置'));
+      }
+    }
+    $('access-issue').textContent = agent ? info.issue || '' : pairingEnabled() ? '点击「添加设备」，选择空间并生成一次性接入码。' : '当前服务没有可接入的身份。请先完成部署中的身份绑定，再刷新此页。';
+    $('access-issue').hidden = !$('access-issue').textContent;
+    $('access-builder').hidden = !info?.writes.length || agent.device_status !== undefined || agent.credential_configured !== true;
+    $('access-project').value = '';
+    const select = $('access-write'); select.replaceChildren();
+    $('access-reads').replaceChildren();
+    state.accessReads = [];
+    if (!$('access-builder').hidden) {
+      const chosen = info.selected || (!agent.default_write_namespace && info.writes.length === 1 && info.writes[0]);
+      if (!chosen) appendOption(select, '', '请选择一个可写空间');
+      for (const space of info.writes) appendOption(select, space.id, spaceLabel(space));
+      select.value = chosen?.id || '';
+      state.accessReads = list(agent.default_read_namespaces).filter((ns) => info.reads.some((s) => s.id === ns));
+      for (const space of info.reads) {
+        const label = element('label'); label.title = space.id;
+        const input = element('input'); input.type = 'checkbox'; input.value = space.id;
+        input.checked = state.accessReads.includes(space.id);
+        input.addEventListener('change', () => {
+          state.accessReads = state.accessReads.filter((ns) => ns !== space.id);
+          if (input.checked) state.accessReads.push(space.id);
+          updateAccessCommand();
+        });
+        label.append(input, element('span', spaceLabel(space))); $('access-reads').append(label);
+      }
+    }
+    updateControls();
+  }
+  function clearAccessOutput() {
+    state.copySequence++;
+    $('access-command').textContent = ''; $('access-output').hidden = true;
+    $('copy-feedback').textContent = ''; $('copy-manual').value = ''; $('copy-manual').hidden = true;
+    $('access-verify').textContent = ''; $('access-error').textContent = '';
+  }
+  function updateAccessCommand() {
+    clearAccessOutput();
+    const agent = accessProfiles().find((a) => a.id === state.accessId);
+    if (!agent || agent.device_status !== undefined || $('access-builder').hidden || $('access-detail').hidden || state.view !== 'agents') return;
+    const origin = window.location.origin;
+    const write = $('access-write').value;
+    const project = $('access-project').value.trim();
+    const reads = state.accessReads;
+    const { reads: readable, writes } = accessInfo(agent);
+    const error = $('access-error');
+    $('access-read-count').textContent = `${reads.length} / 8`;
+    $('access-scope-note').textContent = [
+      '仅配置目标设备，不修改服务授权。',
+      write === 'shared' ? '交接也会写入共享空间。' : '',
+      write && !reads.includes(write) ? '检索未包含写入空间。' : '',
+      reads.length > 1 ? `检索顺序：${reads.map((id) => names([id])).join(' → ')}。` : '',
+    ].join('');
+    // Use only the console origin and strictly validated IDs in shell commands or AI instructions.
+    if (!state.authenticated || !state.fresh || state.pending || state.mutationBusy || state.accessStale) error.textContent = '请等待授权同步，或刷新后重新生成。';
+    else if (!safeOrigin(origin)) error.textContent = '请从 HTTPS 或本机回环地址打开后台。';
+    else if (!write) error.textContent = '请先选择写入空间。';
+    else if (!reads.length || reads.length > 8) error.textContent = '请选择 1 至 8 个检索空间。';
+    else if (project && (!slug(project) || project === 'daily')) error.textContent = '项目 ID 仅支持 1–128 位小写字母、数字和连字符，不以连字符开头；daily 会跳过 Harness。';
+    else if (agent.credential_configured !== true || (agent.id !== '@legacy' && !slug(agent.id)) ||
+      (state.tenant && !slug(state.tenant)) || !slug(write) || !writes.some((s) => s.id === write) ||
+      new Set(reads).size !== reads.length || !reads.every((id) => slug(id) && readable.some((s) => s.id === id))) {
+      error.textContent = '身份或授权范围无效，请刷新后核对。';
+    }
+    if (error.textContent) return;
+    const args = ['harness', '--url', origin.includes('[') ? `"${origin}"` : origin];
+    if (state.tenant) args.push('--tenant', state.tenant);
+    if (agent.id !== '@legacy') args.push('--agent-id', agent.id);
+    args.push('--namespace', write, '--read-namespaces', reads.join(','), 'setup', '--token-env', 'HARNESS_TOKEN');
+    if (project) args.push('--project', project, '--project-root', '.');
+    $('access-command').textContent = args.join(' ');
+    $('access-verify').textContent = [
+      loopbackOrigin(origin) ? '回环地址只连接目标设备本身，跨机器请使用 HTTPS 服务地址。' : '',
+      project ? `请在 ${project} 的项目根目录运行，将更新该目录绑定。` : '',
+      '返回 connected 后，用 harness doctor 核对连接。',
+    ].join('');
+    $('access-output').hidden = false;
+  }
+  async function copyAccess(guide) {
+    updateAccessCommand();
+    const command = $('access-command').textContent;
+    if (!command) return;
+    const sequence = state.copySequence;
+    const text = guide ? [
+      '请帮我接入 Harness。先确认服务地址和运行环境，若没有客户端，从 https://github.com/YS1109/harness-server-public/releases 选择对应平台的正式版并校验 SHA256SUMS。',
+      '核对现有配置和环境覆盖项，不替换其他身份或租户；必要时使用独立 HARNESS_CLIENT_CONFIG。请让我在目标环境安全注入 Agent 的 HARNESS_TOKEN，不在聊天中索取、不输出或保存令牌。',
+      $('access-verify').textContent, command,
+      '用只读检查确认身份、读写空间和项目绑定，不试写记忆；确认后再询问是否接入日常规则。',
+    ].join('\n') : command;
+    try {
+      await window.navigator.clipboard.writeText(text);
+      if (sequence === state.copySequence) $('copy-feedback').textContent = guide ? '已复制配置说明，可交给目标设备上的 AI。' : '接入命令已复制。';
+    } catch {
+      if (sequence !== state.copySequence) return;
+      const area = $('copy-manual'); area.hidden = false; area.value = text; area.focus(); area.select();
+      $('copy-feedback').textContent = '浏览器未允许自动复制，请手动复制下方已选内容。';
+    }
+  }
+  function pairingEnabled() { return state.overview?.pairing_enabled === true; }
+  function pendingPairings() { return pairingEnabled() ? list(state.overview.pending_pairings) : []; }
+  function pairingOriginAllowed() {
+    return safeOrigin(window.location.origin) && (!state.tenant || slug(state.tenant));
+  }
+  function renderPairings() {
+    const pending = pendingPairings();
+    const container = $('pairing-list'); container.replaceChildren();
+    $('pending-pairings').hidden = !pending.length;
+    for (const device of pending) {
+      const row = element('div', undefined, 'pending-device');
+      const details = element('div');
+      const expires = Date.parse(device.expires_at) <= Date.now() ? '已过期' : `到期：${dateLabel(device.expires_at)}`;
+      details.append(element('strong', device.name), element('code', device.id),
+        element('div', `${expires} · 读取：${names(device.read_namespaces)} · 写入：${names(device.write_namespaces)}`, 'hint'));
+      const cancel = button('取消配对', () => revokePairing(device, true), 'destructive');
+      cancel.dataset.cancelPairing = device.id;
+      row.append(details, cancel); container.append(row);
+    }
+    const pairing = state.pairing;
+    if (pairing?.code && !pending.some((device) => device.id === pairing.id && device.sha256 === pairing.sha256)) closePairing();
+  }
+  async function revokePairing(device, pending) {
+    if (!device || !state.authenticated || !state.fresh || state.accessStale || state.mutationBusy || state.pending || !pairingEnabled()) return;
+    if (pending ? !pendingPairings().includes(device) : device.device_status !== 'active' || !agents().includes(device)) return;
+    if (!pairingOriginAllowed()) return notice('请从 HTTPS 或本机回环地址打开后台。', true);
+    if (!slug(device.id) || !device.sha256) return notice('缺少设备版本信息，请刷新后重试。', true);
+    const label = pending ? '取消配对' : '撤销设备';
+    const effect = pending ? '未使用的接入码将失效。' : '此设备的凭据将失效，重新接入需要再次配对。';
+    if (!window.confirm(`确定${label}「${device.name}」？\n${device.id}\n${effect}`)) return;
+    await submitMutation('POST', `${pairingsPath}/${device.id}/revoke`, { expected_sha256: device.sha256 }, `${label}「${device.name}」`);
+  }
+  function closePairing() {
+    const pairing = state.pairing;
+    if (pairing) {
+      clearTimeout(pairing.timer);
+      pairing.code = '';
+      state.pairing = null;
+    }
+    $('pairing-code').value = ''; $('pairing-code').hidden = true;
+    $('pairing-feedback').textContent = ''; $('pairing-expiry').textContent = '';
+    $('pairing-error').textContent = ''; $('pairing-title').textContent = '添加设备';
+    $('pairing-result').hidden = $('pairing-wait').hidden = true;
+    $('pairing-form').reset(); $('pairing-spaces').replaceChildren(); $('pairing-default-write').replaceChildren();
+    $('pairing-scope').textContent = ''; $('pairing-count').textContent = '';
+    if ($('pairing-dialog').open) $('pairing-dialog').close();
+  }
+  function pairingGrants() {
+    const reads = []; const writes = [];
+    for (const row of $('pairing-spaces').children) {
+      if (row.querySelector('[data-role="read"]').checked) reads.push(row.dataset.namespace);
+      if (row.querySelector('[data-role="write"]').checked) writes.push(row.dataset.namespace);
+    }
+    const select = $('pairing-default-write');
+    const previous = select.value;
+    select.replaceChildren();
+    for (const id of writes) appendOption(select, id, spaceLabel(namespaces().find((space) => space.id === id)));
+    select.value = writes.includes(previous) ? previous : writes.find((id) => id !== 'shared') || writes[0] || '';
+    $('pairing-default-field').hidden = writes.length < 2;
+    const target = select.value;
+    const ordered = target ? [target, ...reads.filter((id) => id !== target)] : reads;
+    $('pairing-count').textContent = `${reads.length} / 8`;
+    $('pairing-scope').textContent = !select.options.length ? '请至少选择一个写入空间。' :
+      `默认写入：${names([target])}。${writes.includes('shared') ? '已允许写入 shared 共享空间。' : ''}`;
+    $('pairing-error').textContent = reads.length > 8 ? '最多选择 8 个默认读取空间，请减少选择。' : '';
+    $('pairing-submit').disabled = !target || reads.length > 8 || !state.fresh || state.accessStale || !!state.pending;
+    return { read_namespaces: ordered, write_namespaces: writes, default_read_namespaces: ordered, default_write_namespace: target };
+  }
+  function openPairing() {
+    if (!state.authenticated || !pairingEnabled() || !state.fresh || state.accessStale || state.pending || state.mutationBusy || state.pairing) return;
+    if (!pairingOriginAllowed()) return notice('请从 HTTPS 或本机回环地址打开后台。', true);
+    const spaces = namespaces().filter((space) => space.status === 'ACTIVE' && slug(space.id));
+    if (!spaces.length) return notice('没有可写空间。请先新建空间或恢复已归档的空间。', true);
+    state.pairing = {};
+    $('pairing-form').hidden = false;
+    for (const space of spaces) {
+      const row = element('div', undefined, 'pairing-space'); row.dataset.namespace = space.id;
+      const name = element('span', spaceLabel(space));
+      if (space.id === 'shared') name.append(element('code', ' shared'));
+      row.append(name);
+      const controls = {};
+      for (const [role, text] of [['read', '读取'], ['write', '写入']]) {
+        const label = element('label'); const input = element('input');
+        input.type = 'checkbox'; input.dataset.role = role;
+        input.setAttribute('aria-label', `${spaceLabel(space)}：${text}`);
+        controls[role] = input;
+        label.append(input, element('span', text)); row.append(label);
+      }
+      const { read, write } = controls;
+      let explicitRead = false;
+      read.addEventListener('change', () => { explicitRead = read.checked; pairingGrants(); });
+      write.addEventListener('change', () => {
+        read.checked = write.checked || explicitRead; read.disabled = write.checked;
+        pairingGrants();
+      });
+      $('pairing-spaces').append(row);
+    }
+    pairingGrants(); $('pairing-dialog').showModal(); $('pairing-name').focus();
+  }
+  async function createPairing(event) {
+    event.preventDefault();
+    if (!state.pairing || $('pairing-form').hidden || !state.authenticated || !pairingEnabled() || state.accessStale || !state.fresh || state.pending) return;
+    const name = $('pairing-name').value.trim();
+    const grants = pairingGrants();
+    const error = $('pairing-error');
+    if (!name) { error.textContent = '设备名称不能为空。'; return; }
+    if (!pairingOriginAllowed()) { error.textContent = '请从 HTTPS 或本机回环地址打开后台。'; return; }
+    const reads = grants.read_namespaces;
+    if (reads.length > 8 || !grants.write_namespaces.includes(grants.default_write_namespace) ||
+        !grants.write_namespaces.every((id) => reads.includes(id)) ||
+        !reads.every((id) => namespaces().some((space) => space.id === id && space.status === 'ACTIVE'))) {
+      error.textContent = '请选择至少一个可写空间，默认读取仅限 1 至 8 个使用中的空间。'; return;
+    }
+    await submitMutation('POST', pairingsPath, { name, ...grants }, `为「${name}」生成接入码`);
+  }
+  function checkPairing() {
+    const pairing = state.pairing;
+    if (!pairing?.code) return false;
+    if (Date.now() >= pairing.expires || !state.authenticated || !pairingOriginAllowed() || !$('pairing-dialog').open) {
+      closePairing(); notice('接入码已失效或已清除，请刷新查看配对状态。', true); return false;
+    }
+    return true;
+  }
+  function showPairing(pairing, result) {
+    if (state.pairing !== pairing || !$('pairing-dialog').open || !state.authenticated || !pairingEnabled() || !pairingOriginAllowed()) return;
+    pairing.id = result.id; pairing.sha256 = result.sha256;
+    pairing.expires = Math.min(Date.parse(result.expires_at), Date.now() + 600000);
+    pairing.code = `hp1.${result.code}.${state.tenant || ''}.${window.location.origin}`;
+    if (!checkPairing()) return;
+    pairing.timer = setTimeout(() => {
+      if (state.pairing !== pairing) return;
+      closePairing(); notice('接入码已失效，请刷新查看配对状态。', true);
+    }, pairing.expires - Date.now());
+    $('pairing-wait').hidden = true; $('pairing-result').hidden = false;
+    $('pairing-title').textContent = `接入「${result.name}」`;
+    $('pairing-expiry').textContent = `仅可使用一次，10 分钟内有效 · ${dateLabel(result.expires_at)} 到期`;
+    $('pairing-loopback').hidden = !loopbackOrigin(window.location.origin);
+    $('pairing-copy').focus();
+  }
+  async function copyPairing() {
+    if (!checkPairing()) return;
+    const pairing = state.pairing;
+    try {
+      await window.navigator.clipboard.writeText(pairing.code);
+      if (pairing !== state.pairing || !checkPairing()) return;
+      $('pairing-code').value = ''; $('pairing-code').hidden = true;
+      $('pairing-feedback').textContent = '已复制。请在目标终端隐藏粘贴，使用后清空剪贴板。';
+    } catch {
+      if (pairing !== state.pairing || !checkPairing()) return;
+      const area = $('pairing-code'); area.value = pairing.code; area.hidden = false; area.focus(); area.select();
+      $('pairing-feedback').textContent = '浏览器未允许自动复制，请手动复制下方接入码。';
+    }
   }
   async function loadOverview() {
     const epoch = state.epoch;
     const sequence = ++state.overviewSequence;
+    state.fresh = false; updateControls();
     connection('正在同步');
     try {
       const data = await request('/admin/api/overview', { group: 'overview' });
       if (epoch !== state.epoch || sequence !== state.overviewSequence) return false;
       if (!Array.isArray(data.namespaces) || !Array.isArray(data.agents)) throw new Error('无效响应');
-      state.overview = data; state.fresh = true;
+      state.overview = data; state.fresh = true; state.accessStale = false;
       if (!currentNamespace()) state.namespace = namespaces()[0]?.id ?? null;
       renderNavigation(); renderNamespace(); renderAgents(); populateSpaces(); updateControls();
       connection('已连接', 'online');
@@ -438,7 +808,7 @@
       select.replaceChildren();
       if (id === 'runtime-namespace' || id === 'knowledge-namespace') { const all = element('option', '全部空间（全局）'); all.value = ''; select.append(all); }
       namespaces().forEach((space) => {
-        const option = element('option', `${space.name} · ${space.id}${space.status === 'ARCHIVED' ? '（已归档）' : ''}`);
+        const option = element('option', spaceLabel(space)); option.title = space.id;
         option.value = space.id; select.append(option);
       });
       select.value = [...select.options].some((option) => option.value === previous) ? previous : (['runtime-namespace','knowledge-namespace'].includes(id) ? '' : state.namespace || '');
@@ -551,40 +921,55 @@
     table.append(body); wrap.append(table); return wrap;
   }
   function renderRuntime(data) {
-    const content = $('runtime-content'); content.replaceChildren(); const storage = data.storage || {}; const metrics = data.metrics || {};
-    const scope = element('div', undefined, 'info-box');
-    scope.append(element('strong', `净收益：${data.net_benefit || '尚未测量'}`), element('p', '调用量、耗时与字符量用于观察资源成本；字符数不等于 token，统计不代表收益或货币成本。'));
-    scope.append(element('p', typeof data.metrics_scope === 'string' ? data.metrics_scope : JSON.stringify(data.metrics_scope ?? '采集边界尚未返回。'), 'scope-note'));
-    const coverage = data.coverage || {};
-    scope.append(element('p', `采集起点：${dateLabel(data.observed_since)}；全局采集健康：损坏事件 ${number(coverage.malformed_events)}，不可读文件 ${number(coverage.unreadable_files)}，本进程丢弃事件 ${number(coverage.dropped_events_this_process)}。`, 'scope-note'));
-    if (metrics.observed_calls === 0) scope.append(element('p', '当前范围暂无采集数据；历史调用不会从旧日志补算。', 'hint'));
-    content.append(scope);
-    const purposeNames = { task:'日常任务', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
-    content.append(element('h2','按调用用途观察'));
-    content.append(element('p',data.purpose_scope || '服务尚未返回用途数据，不从历史猜测。','hint'));
-    content.append(simpleTable('用途成本',['用途','调用','失败','处理总耗时','处理 P50','返回字符'],Object.entries(data.purpose_metrics || {}).map(([p,m])=>[purposeNames[p] || p,number(m.observed_calls),number(m.failures),number(m.handler_ms_total,' ms'),number(m.handler_ms_p50,' ms'),number(m.returned_characters)])));
-    const summary = element('div', undefined, 'runtime-meta');
+    const root = $('runtime-content');
+    const expanded = new Set([...root.querySelectorAll('details')].filter((d) => d.open).map((d) => d.dataset.section));
+    root.replaceChildren();
+    const storage = data.storage || {}; const metrics = data.metrics || {};
+    function fold(title) {
+      const section = element('details', undefined, 'runtime-fold');
+      section.dataset.section = title; section.open = expanded.has(title);
+      section.append(element('summary', title)); root.append(section); return section;
+    }
+    const primary = element('div', undefined, 'metric-grid overview-calls');
+    for (const [label, value] of [
+      ['观测调用', number(metrics.observed_calls)], ['失败调用', number(metrics.failures)],
+      ['重试调用', number(metrics.retries)], ['处理耗时 P90', number(metrics.handler_ms_p90, ' ms')],
+    ]) primary.append(metricCard(label, value));
+    root.append(primary);
     const uptime = typeof data.uptime_seconds === 'number' ? `${number(Math.floor(data.uptime_seconds / 3600))} 小时 ${Math.floor(data.uptime_seconds % 3600 / 60)} 分钟` : '未观测';
-    summary.append(element('span', sampleLabel(data)), element('span', `版本 ${data.version ?? '未知'}`), element('span', `已运行 ${uptime}`), element('span', `统计窗口 ${number(data.window_days, ' 天')}`));
-    const build = data.build || {};
-    summary.append(element('span', `构建提交 ${build.commit ?? '未知'} · 工作区 ${typeof build.dirty === 'boolean' ? (build.dirty ? '含未提交修改' : '干净') : '未知'}`), element('span', `构建时间 ${dateLabel(build.built_at)} · 目标 ${build.target ?? '未知'}`));
-    content.append(summary, element('h2', '调用与耗时'));
-    const calls = element('div', undefined, 'metric-grid');
-    [
-      ['观测调用', number(metrics.observed_calls)], ['失败调用', number(metrics.failures)], ['重试调用', number(metrics.retries)], ['分组调用', number(metrics.grouped_calls)], ['执行组', number(metrics.execution_groups)],
-      ['处理总耗时', number(metrics.handler_ms_total, ' ms')], ['处理耗时 P50', number(metrics.handler_ms_p50, ' ms')], ['处理耗时 P90', number(metrics.handler_ms_p90, ' ms')],
-      ['返回字符', number(metrics.returned_characters), `字符观测覆盖 ${number(metrics.returned_character_observed_calls)} 次调用`],
-      ['交接字符', number(metrics.handoff_characters), '返回的交接字符合计，含幂等重放；不代表新增写入量'],
-    ].forEach((args) => calls.append(metricCard(...args)));
-    content.append(calls, element('h2', '内存存储计数（全局）'));
+    const summary = element('div', undefined, 'runtime-meta');
+    summary.append(element('span', `服务版本 ${data.version ?? '未知'}`), element('span', `已运行 ${uptime}`), element('span', `净收益：${data.net_benefit || '尚未测量'}`));
+    root.append(summary);
+    if (metrics.observed_calls === 0) root.append(element('p', '当前范围暂无采集数据；历史调用不会从旧日志补算。', 'hint'));
     const resources = element('div', undefined, 'metric-grid');
-    const bytes = (value) => typeof value === 'number' ? `${number(value / 1024 / 1024)} MiB` : '未观测';
+    const bytes = (value) => typeof value !== 'number' ? '未观测' :
+      value < 1024 ? number(value, ' B') : value < 1048576 ? number(value / 1024, ' KiB') : number(value / 1048576, ' MiB');
     [
       ['文档数量', number(storage.documents), `上限 ${number(storage.document_limit)} 篇`],
       ['文档体积', bytes(storage.document_bytes), `上限 ${bytes(storage.document_bytes_limit)}`],
       ['幂等回执', number(storage.receipts)],
     ].forEach((args) => resources.append(metricCard(...args)));
-    content.append(resources, element('p', `当前修订：${storage.revision ?? '未观测'}。${data.storage_scope || '存储容量为全局，空间筛选仅影响调用统计'}。存储不随统计窗口变化。`, 'hint revision-note'));
+    root.append(element('h2', '内存存储（全局）'), resources);
+    let content = fold('调用成本与统计口径');
+    const scope = element('div', undefined, 'info-box');
+    scope.append(element('strong', `净收益：${data.net_benefit || '尚未测量'}`), element('p', '调用量、耗时与字符量用于观察资源成本；字符数不等于 token，统计不代表收益或货币成本。'));
+    scope.append(element('p', typeof data.metrics_scope === 'string' ? data.metrics_scope : JSON.stringify(data.metrics_scope ?? '采集边界尚未返回。'), 'scope-note'));
+    const coverage = data.coverage || {};
+    scope.append(element('p', `采集起点：${dateLabel(data.observed_since)}；全局采集健康：损坏事件 ${number(coverage.malformed_events)}，不可读文件 ${number(coverage.unreadable_files)}，本进程丢弃事件 ${number(coverage.dropped_events_this_process)}。`, 'scope-note'));
+    content.append(scope);
+    const purposeNames = { task:'日常任务', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
+    content.append(element('h2','按调用用途观察'));
+    content.append(element('p',data.purpose_scope || '服务尚未返回用途数据，不从历史猜测。','hint'));
+    content.append(simpleTable('用途成本',['用途','调用','失败','处理总耗时','处理 P50','返回字符'],Object.entries(data.purpose_metrics || {}).map(([p,m])=>[purposeNames[p] || p,number(m.observed_calls),number(m.failures),number(m.handler_ms_total,' ms'),number(m.handler_ms_p50,' ms'),number(m.returned_characters)])));
+    const calls = element('div', undefined, 'metric-grid');
+    [
+      ['分组调用', number(metrics.grouped_calls)], ['执行组', number(metrics.execution_groups)],
+      ['处理总耗时', number(metrics.handler_ms_total, ' ms')], ['处理耗时 P50', number(metrics.handler_ms_p50, ' ms')],
+      ['返回字符', number(metrics.returned_characters), `字符观测覆盖 ${number(metrics.returned_character_observed_calls)} 次调用`],
+      ['交接字符', number(metrics.handoff_characters), '返回的交接字符合计，含幂等重放；不代表新增写入量'],
+    ].forEach((args) => calls.append(metricCard(...args)));
+    content.append(calls, element('p', `当前修订：${storage.revision ?? '未观测'}。${data.storage_scope || '存储容量为全局，空间筛选仅影响调用统计'}。存储不随统计窗口变化。`, 'hint revision-note'));
+    content = fold('命令、错误与路由分布');
     const breakdowns = element('div', undefined, 'runtime-breakdowns');
     const diagnosticLabels = { field_format: '字段格式', body_budget: '正文预算', other_validation: '其他校验', unclassified: '未分类（含历史）', auto: '已选择专题（含显式指定）', candidates: '仅候选摘要', none: '无专题或候选', unknown: '未观测/失败（含历史）' };
     for (const [label, key, name] of [['命令分布', 'commands', '命令'], ['错误分布', 'error_codes', '错误码'], ['校验失败分类', 'validation_reasons', '固定类别'], ['路由返回结果', 'route_results', '结果']]) {
@@ -593,8 +978,11 @@
       section.append(simpleTable(label, [name, '次数'], values.sort((a, b) => (b[1] || 0) - (a[1] || 0)).map(([key, value]) => [diagnosticLabels[key] || key, number(value)])));
       breakdowns.append(section);
     }
-    content.append(breakdowns, element('h2', '各命令耗时'));
+    content.append(breakdowns);
     content.append(element('p', '分类只覆盖已采集的业务处理器错误；历史缺失字段不追溯猜测。路由分布只计 route/start，选中或返回候选不代表选对；get 返回字符从支持本字段的版本开始观测，字符不代表实际阅读量。', 'hint'));
+    content = fold('各命令耗时、协议与构建版本');
+    const build = data.build || {};
+    content.append(element('p', `构建提交 ${build.commit ?? '未知'} · 工作区 ${typeof build.dirty === 'boolean' ? (build.dirty ? '含未提交修改' : '干净') : '未知'} · 构建时间 ${dateLabel(build.built_at)} · 目标 ${build.target ?? '未知'}`, 'hint revision-note'));
     const commands = metrics.command_metrics || data.command_metrics || {};
     const pair = (values, key) => {
       const count = key === 'handler_ms' ? values?.observed_calls : values?.[`${key.replace(/_ms$/, '')}_observed_calls`];
@@ -612,7 +1000,8 @@
       if (entries.length > 8) section.append(element('p', `另有 ${entries.length - 8} 项未展开`, 'hint'));
       versions.append(section);
     }
-    content.append(versions, element('h2', '各空间观测'));
+    content.append(versions);
+    content = fold('各空间观测');
     content.append(simpleTable('各空间观测', ['空间', '调用', '失败', '重试', '处理总耗时', '返回字符'], list(data.namespaces).map((space) => {
       const m = space.metrics || {};
       return [`${space.name || space.id} · ${space.id}`, number(m.observed_calls), number(m.failures), number(m.retries), number(m.handler_ms_total, ' ms'), number(m.returned_characters)];
@@ -935,17 +1324,23 @@
     $('namespace-save').textContent = create ? '创建空间' : '保存修改';
     updateControls(); $('namespace-dialog').showModal(); $('namespace-name').focus();
   }
-  function openAgent(id) {
+  function openAgent(id, target) {
     if (!state.fresh || state.pending || state.mutationBusy || !closeEditor()) return;
     const agent = agents().find((a) => a.id === id);
-    if (!agent) return;
+    if (!canEditAgent(agent)) return;
     state.editor = { type: 'agent', id, sha256: agent.sha256 };
     $('agent-dialog-title').textContent = '编辑 Agent 权限';
-    $('agent-identity').textContent = `${agent.id} · 凭据由部署配置注册`;
+    $('agent-identity').textContent = `${agent.id} · ${agent.credential_configured ? '已绑定凭据' : '尚未确认凭据绑定'}`;
     $('agent-name').value = agent.name || agent.id;
     const grants = $('agent-grants'); grants.replaceChildren();
     const referenced = [...list(agent.read_namespaces), ...list(agent.write_namespaces), ...list(agent.default_read_namespaces), ...(agent.default_write_namespace ? [agent.default_write_namespace] : [])];
     const spaces = [...namespaces()];
+    const preset = $('grant-target'); preset.replaceChildren();
+    appendOption(preset, '', '选择工作空间');
+    spaces.filter((space) => space.status === 'ACTIVE').forEach((space) => appendOption(preset, space.id, spaceLabel(space)));
+    preset.value = target || '';
+    $('grant-shared').checked = false; $('grant-shared-option').hidden = preset.value === 'shared';
+    $('grant-note').textContent = '为选中空间增加读写及默认读取，设为默认写入。不移除其他授权，保存后生效。';
     new Set(referenced).forEach((namespaceId) => {
       if (namespaceId !== '*' && !spaces.some((n) => n.id === namespaceId)) spaces.push({ id: namespaceId, name: `${namespaceId}（未返回的空间）` });
     });
@@ -957,6 +1352,7 @@
       for (const [role, label, ids] of [['read', '读取', agent.read_namespaces], ['write', '写入', agent.write_namespaces], ['defaultRead', '默认读取', agent.default_read_namespaces]]) {
         const cell = element('td'); const control = element('input');
         control.type = 'checkbox'; control.dataset.role = role; control.checked = list(ids).includes(namespace.id);
+        if (role === 'write' && namespace.status === 'ARCHIVED' && !control.checked) control.dataset.locked = 'true';
         control.setAttribute('aria-label', `${namespace.name}：${label}`);
         const labelNode = element('label'); labelNode.append(control); cell.append(labelNode); row.append(cell);
         control.addEventListener('change', () => {
@@ -970,6 +1366,28 @@
     rebuildDefaultWrite(agent.default_write_namespace);
     updateControls(); $('agent-dialog').showModal(); $('agent-name').focus();
   }
+  function applyPreset() {
+    const target = $('grant-target').value;
+    const rows = [...$('agent-grants').querySelectorAll('tr')];
+    const ids = new Set([target]);
+    if ($('grant-shared').checked) ids.add('shared');
+    if (!namespaces().some((s) => s.id === target && s.status === 'ACTIVE') ||
+        [...ids].some((id) => !rows.some((row) => row.dataset.namespace === id))) return;
+    for (const [role, max] of [['defaultRead', 8], ['read', 16]]) {
+      if (rows.filter((row) => ids.has(row.dataset.namespace) || row.querySelector(`[data-role="${role}"]`).checked).length > max) {
+        $('grant-note').textContent = `未应用：将超过${role === 'read' ? '读取授权' : '默认读取'}上限 ${max}，请先调整已有选择。`;
+        return;
+      }
+    }
+    for (const row of rows) {
+      if (!ids.has(row.dataset.namespace)) continue;
+      row.querySelector('[data-role="read"]').checked = true;
+      row.querySelector('[data-role="defaultRead"]').checked = true;
+      if (row.dataset.namespace === target) row.querySelector('[data-role="write"]').checked = true;
+    }
+    rebuildDefaultWrite(target); dirty();
+    $('grant-note').textContent = `已填入，尚未保存。默认写入：${names([target])}。${target === 'shared' ? '将允许写入共享空间。' : ''}请核对下方权限表。`;
+  }
   function rebuildDefaultWrite(initial) {
     const select = $('agent-default-write'); const previous = initial === undefined ? select.value : initial;
     select.replaceChildren();
@@ -977,37 +1395,88 @@
     $('agent-grants').querySelectorAll('tr').forEach((row) => {
       if (!row.querySelector('[data-role="write"]').checked) return;
       const id = row.dataset.namespace;
-      const option = element('option', namespaces().find((n) => n.id === id)?.name || id); option.value = id; select.append(option);
+      const space = namespaces().find((n) => n.id === id);
+      if (space?.status === 'ARCHIVED' && id !== previous) return;
+      appendOption(select, id, space ? spaceLabel(space) : id);
     });
     select.value = [...select.options].some((option) => option.value === previous) ? previous : '';
   }
   async function submitMutation(method, path, payload, label) {
-    if (state.pending || state.mutationBusy || !state.fresh) return;
+    if (!state.authenticated || state.pending || state.mutationBusy || !state.fresh) return;
+    const pairing = path.startsWith(pairingsPath);
     if (typeof crypto.randomUUID !== 'function') {
+      if (pairing) {
+        const message = '浏览器不支持安全 UUID，请使用 HTTPS 或 localhost 上的现代浏览器。';
+        if (state.pairing) $('pairing-error').textContent = message; else notice(message, true);
+        return;
+      }
       const target = state.editor?.type === 'document' ? $('document-error') : state.editor?.type === 'agent' ? $('agent-form-error') : $('namespace-form-error');
       target.textContent = '浏览器不支持安全 UUID，请使用 HTTPS 或 localhost 上的现代浏览器。';
       return;
     }
-    state.pending = { method, path, body: JSON.stringify(payload), key: crypto.randomUUID(), label };
+    const setupFor = state.view === 'agents' && !$('access-detail').hidden && path === '/admin/api/namespaces' &&
+      agents().some((a) => a.id === state.accessId && a.credential_configured === true) ? state.accessId : null;
+    state.pending = { method, path, body: JSON.stringify(payload), key: crypto.randomUUID(), label, setupFor, pairing, readBody: pairing || !!setupFor };
     await sendPending();
+  }
+  async function performMutation(operation) {
+    const creating = operation.path === pairingsPath;
+    if (creating) {
+      state.pairing ||= {};
+      $('pairing-form').hidden = true; $('pairing-wait').hidden = false;
+      if (!$('pairing-dialog').open) $('pairing-dialog').showModal();
+    }
+    const pairing = state.pairing;
+    const result = await request(operation.path, operation);
+    if (creating) {
+      if (!slug(result?.id) || !result.sha256 || typeof result.name !== 'string' ||
+          typeof result.code !== 'string' || !/^[a-f0-9]{64}$/.test(result.code) ||
+          typeof result.expires_at !== 'string' || !Number.isFinite(Date.parse(result.expires_at))) throw new Error('接入码响应无效');
+      if (pairing === state.pairing) state.pairingTarget = result.id;
+      showPairing(pairing, result);
+    } else if (operation.pairing && (result?.revoked !== true || operation.path !== `${pairingsPath}/${result.id}/revoke`)) {
+      throw new Error('撤销响应无效');
+    }
+    return result?.namespace?.id;
   }
   async function sendPending() {
     if (!state.authenticated || !state.pending || state.mutationBusy) return;
     const operation = state.pending; const epoch = state.epoch;
+    if (operation.pairing && (!pairingEnabled() || !pairingOriginAllowed())) return notice('当前服务未启用配对或地址不安全，请核对后重试。', true);
+    if (agents().some((agent) => agent.device_status === 'revoked' && operation.path === `/admin/api/agents/${encodeURIComponent(agent.id)}`)) {
+      return notice('设备已撤销，无法再次提交权限修改。请放弃重试并刷新。', true);
+    }
     state.mutationBusy = true; notice('正在提交…'); updateControls();
     const formError = state.editor?.type === 'document' ? $('document-error') : state.editor?.type === 'agent' ? $('agent-form-error') : $('namespace-form-error');
     formError.textContent = '';
     try {
-      await request(operation.path, operation);
-      if (epoch !== state.epoch) return;
+      const namespaceId = await performMutation(operation);
+      if (epoch !== state.epoch || !state.authenticated || operation !== state.pending) return;
       state.pending = null; state.fresh = false;
       closeEditor(true); notice('已保存，正在刷新最新数据…');
+      if (operation.path === pairingsPath) {
+        clearViewReads(); state.view = 'agents'; $('agent-search').value = '';
+        renderNavigation(); renderNamespace();
+      }
       const refreshed = await loadOverview();
-      if (epoch !== state.epoch) return;
-      notice(refreshed ? `${operation.label}已完成。` : '写入已成功，但最新数据读取失败。请刷新后再编辑；无需重复提交。', !refreshed);
+      if (epoch !== state.epoch || !state.authenticated) return;
+      const completed = operation.path === pairingsPath ? '请刷新查看配对状态。接入码关闭或到期后无法找回。' : `${operation.label}已完成。`;
+      notice(refreshed ? completed : '写入已成功，但最新数据读取失败。请刷新后再编辑；无需重复提交。', !refreshed);
       if (refreshed) await loadCurrentView();
+      if (refreshed && epoch === state.epoch && state.view === 'agents' && operation.setupFor &&
+          operation.setupFor === state.accessId && !$('access-detail').hidden &&
+          namespaces().some((s) => s.id === namespaceId && s.status === 'ACTIVE')) {
+        state.mutationBusy = false;
+        openAgent(operation.setupFor, namespaceId);
+      }
     } catch (error) {
       if (epoch !== state.epoch) return;
+      if (operation.path === pairingsPath) {
+        if (state.pairing && $('pairing-spaces').children.length && error.status >= 400 && error.status < 500 && error.status !== 409) {
+          $('pairing-wait').hidden = true; $('pairing-form').hidden = false;
+          $('pairing-error').textContent = errorText(error);
+        } else closePairing();
+      }
       if (error.status === 409) {
         state.pending = null;
         if (state.editor?.type === 'document') {
@@ -1040,12 +1509,15 @@
   }
   async function refresh() {
     if (state.mutationBusy || !closeEditor()) return;
+    closePairing();
     notice('');
     rememberBrowse(); clearViewReads();
     const refreshed = await loadOverview();
     if (refreshed) await loadCurrentView();
   }
   function resetLocal(preserveBrowse = false) {
+    closePairing();
+    $('pairing-list').replaceChildren(); $('pending-pairings').hidden = true;
     if (!preserveBrowse) {
       try { window.sessionStorage.removeItem(browseSessionKey()); } catch { /* Storage may be disabled. */ }
     }
@@ -1053,6 +1525,9 @@
     controllers.forEach((controller) => controller.abort()); controllers.clear();
     readControllers.clear();
     state.authenticated = false; state.reauth = false; state.resumeDialog = null; state.overview = null; state.namespace = null; state.pending = null;
+    state.accessId = null; state.accessReads = []; state.pairingTarget = null;
+    $('access-builder').hidden = true; $('access-issue').hidden = true; $('agent-search').value = ''; $('access-project').value = '';
+    ['access-name','access-id','access-issue','access-summary','access-reads','access-write','access-scope-note','access-read-count','access-grant-values'].forEach((id) => $(id).replaceChildren());
     state.fresh = false; state.mutationBusy = false; state.view = 'runtime'; state.tab = 'content';
     state.offset = 0; state.kind = ''; state.project = ''; state.query = ''; state.status = ''; state.sort = 'path'; state.total = 0; state.remaining = 0;
     state.browseOffset = 0; state.browseFilters = null; state.browsePages = {};
@@ -1065,7 +1540,7 @@
     ['runtime-state', 'storage-state', 'routing-state'].forEach((id) => { $(id).textContent = ''; });
     $('read-storage').textContent = '读取磁盘容量';
     closeEditor(true); clearViewReads(); notice('');
-    ['namespace-list', 'agents-list', 'members-body', 'audit-table', 'counts'].forEach((id) => $(id).replaceChildren());
+    ['namespace-list', 'agents-list', 'member-agent', 'members-body', 'audit-table', 'counts'].forEach((id) => $(id).replaceChildren());
     ['namespace-title', 'namespace-description', 'namespace-id', 'namespace-status', 'limits-text', 'agent-count', 'pending-description', 'namespace-form-note', 'login-error'].forEach((id) => { $(id).textContent = ''; });
     $('namespace-search').value = ''; $('filters').reset(); $('login-form').reset();
     $('runtime-filters').reset(); $('browse-filters').reset(); populateSpaces();
@@ -1092,6 +1567,8 @@
   }
   function requireLogin() {
     state.authenticated = false; state.reauth = true; state.fresh = false;
+    closePairing();
+    controllers.forEach((controller) => controller.abort());
     if (state.editor?.type === 'document') state.editor.validated = null;
     for (const id of ['namespace-dialog', 'agent-dialog', 'document-dialog', 'template-dialog', 'preview-dialog']) {
       if ($(id).open) { state.resumeDialog = id; $(id).close(); }
@@ -1119,6 +1596,9 @@
     $('login-error').textContent = ''; $('login-state').textContent = '';
     if (state.reauth) {
       state.reauth = false;
+      if (state.editor?.type === 'agent' && !canEditAgent(agents().find((agent) => agent.id === state.editor.id))) {
+        state.resumeDialog = null; closeEditor(true);
+      }
       if (state.resumeDialog) $(state.resumeDialog).showModal();
       state.resumeDialog = null; updateControls();
       notice(state.pending ? '已重新登录。请重试原请求以确认结果。' : '已重新登录，草稿已保留。保存前请重新校验。');
@@ -1186,6 +1666,7 @@
     if ((state.dirty || state.pending || state.mutationBusy) && !window.confirm('退出将清除未保存表单和待重试请求。已发送的写入仍可能完成，确定退出？')) return;
     if ($('logout').disabled) return;
     $('logout').disabled = true;
+    closePairing();
     try {
       await request('/admin/api/logout', { method: 'POST', body: '{}' });
       resetLocal(); $('admin-username').focus();
@@ -1195,10 +1676,48 @@
     } finally { $('logout').disabled = false; }
   });
   $('refresh').addEventListener('click', refresh);
+  function toggleSpaces(visible) {
+    $('space-browser').hidden = !visible;
+    $('space-toggle').setAttribute('aria-expanded', String(visible));
+  }
+  const mobile = window.matchMedia?.('(max-width:620px)');
+  toggleSpaces(!mobile?.matches);
+  mobile?.addEventListener('change', () => toggleSpaces(!mobile.matches));
+  $('space-toggle').addEventListener('click', () => toggleSpaces($('space-browser').hidden));
   $('namespace-search').addEventListener('input', renderNavigation);
   $('create-namespace').addEventListener('click', () => openNamespace(true));
   $('edit-namespace').addEventListener('click', () => openNamespace(false));
   $('global-agents').addEventListener('click', () => selectView('agents'));
+  $('runtime-access').addEventListener('click', () => selectView('agents'));
+  $('runtime-pair').addEventListener('click', openPairing);
+  $('access-pair').addEventListener('click', openPairing);
+  $('access-revoke').addEventListener('click', () => revokePairing(agents().find((agent) => agent.id === state.accessId), false));
+  $('pairing-default-write').addEventListener('change', pairingGrants);
+  $('pairing-form').addEventListener('submit', createPairing);
+  $('pairing-copy').addEventListener('click', copyPairing);
+  for (const id of ['pairing-close', 'pairing-cancel']) $(id).addEventListener('click', closePairing);
+  $('pairing-done').addEventListener('click', refresh);
+  $('pairing-dialog').addEventListener('cancel', (event) => { event.preventDefault(); closePairing(); });
+  $('pairing-dialog').addEventListener('close', () => { if (!$('pairing-dialog').open) closePairing(); });
+  window.addEventListener('pagehide', closePairing);
+  window.addEventListener('focus', checkPairing);
+  document.addEventListener('visibilitychange', checkPairing);
+  $('access-create').addEventListener('click', () => openNamespace(true));
+  $('agent-search').addEventListener('input', () => { renderRoster(); updateAccessCommand(); });
+  $('member-agent').addEventListener('change', updateControls);
+  $('member-grant').addEventListener('click', () => openAgent($('member-agent').value, state.namespace));
+  $('access-edit').addEventListener('click', () => openAgent(state.accessId));
+  $('access-write').addEventListener('change', updateAccessCommand);
+  $('access-project').addEventListener('input', updateAccessCommand);
+  $('copy-setup').addEventListener('click', () => copyAccess(false));
+  $('copy-guide').addEventListener('click', () => copyAccess(true));
+  $('grant-target').addEventListener('change', () => {
+    $('grant-shared-option').hidden = $('grant-target').value === 'shared';
+    if ($('grant-shared-option').hidden) $('grant-shared').checked = false;
+    $('grant-apply').disabled = !$('grant-target').value || state.mutationBusy || !state.fresh || !!state.pending;
+    $('grant-note').textContent = $('grant-target').value === 'shared' ? '注意：选择 shared 将授予共享空间写权限，并默认将交接写入 shared。' : '填入后请核对下方权限。只有点击保存才会更改授权。';
+  });
+  $('grant-apply').addEventListener('click', applyPreset);
   for (const view of ['runtime', 'documents', 'diagnosis', 'handoffs', 'executions']) $(`nav-${view}`).addEventListener('click', () => selectView(view));
   $('read-storage').addEventListener('click', loadStorage);
   $('runtime-filters').addEventListener('submit', (event) => { event.preventDefault(); loadRuntime(); });
@@ -1301,8 +1820,16 @@
     const name = $('agent-name').value.trim();
     if (!name) { $('agent-form-error').textContent = 'Agent 名称不能为空。'; return; }
     if (!state.editor.sha256) { $('agent-form-error').textContent = '缺少版本信息，请刷新后重新编辑。'; return; }
-    const selected = (role) => [...$('agent-grants').querySelectorAll('tr')].filter((row) => row.querySelector(`[data-role="${role}"]`).checked).map((row) => row.dataset.namespace);
-    const payload = { name, read_namespaces: selected('read'), write_namespaces: selected('write'), default_read_namespaces: selected('defaultRead'), default_write_namespace: $('agent-default-write').value || null, expected_sha256: state.editor.sha256 };
+    // Preserve existing read priority when a display name or one grant changes.
+    const original = agents().find((a) => a.id === state.editor.id);
+    if (!canEditAgent(original)) { $('agent-form-error').textContent = '身份不存在或已撤销，请关闭后刷新。'; return; }
+    const selected = (role, previous) => {
+      const ids = [...$('agent-grants').querySelectorAll('tr')].filter((row) => row.querySelector(`[data-role="${role}"]`).checked).map((row) => row.dataset.namespace);
+      // Match registry initialization: new shared background follows device defaults.
+      if (role === 'defaultRead') ids.sort((a, b) => Number(a === 'shared') - Number(b === 'shared'));
+      return [...new Set([...list(previous).filter((id) => ids.includes(id)), ...ids])];
+    };
+    const payload = { name, read_namespaces: selected('read', original?.read_namespaces), write_namespaces: selected('write', original?.write_namespaces), default_read_namespaces: selected('defaultRead', original?.default_read_namespaces), default_write_namespace: $('agent-default-write').value || null, expected_sha256: state.editor.sha256 };
     if (payload.write_namespaces.some((id) => !payload.read_namespaces.includes(id)) || (payload.read_namespaces.length && !payload.default_read_namespaces.length) || payload.read_namespaces.length > 16 || payload.default_read_namespaces.length > 8) { $('agent-form-error').textContent = '写入必须同时授权读取；有读取权限时至少选一个默认读取，最多授权 16 个空间、默认读取 8 个。'; return; }
     if (payload.default_read_namespaces.some((id) => !payload.read_namespaces.includes(id)) || (payload.default_write_namespace && !payload.write_namespaces.includes(payload.default_write_namespace))) {
       $('agent-form-error').textContent = '默认空间必须属于对应的授权范围。'; return;
@@ -1322,10 +1849,11 @@
     state.pending = null; closeEditor(true); updateControls(); await refresh();
   });
   window.addEventListener('beforeunload', (event) => {
+    closePairing();
     rememberBrowse();
     if (state.dirty || state.pending || state.mutationBusy) { event.preventDefault(); event.returnValue = ''; }
   });
-  window.addEventListener('offline', () => { if (state.authenticated) { connection('网络已断开', 'offline'); notice('网络已断开。当前数据可能过期，恢复连接后请手动刷新。', true); } });
+  window.addEventListener('offline', () => { if (state.authenticated) { state.accessStale = true; updateControls(); connection('网络已断开', 'offline'); notice('网络已断开。当前数据可能过期，恢复连接后请手动刷新。', true); } });
   window.addEventListener('online', () => { if (state.authenticated) { connection('网络已恢复，待刷新'); notice('网络已恢复，请点击刷新获取最新数据。'); } });
   setStatuses($('status-filter'), documentStatuses);
   try { const tenant = window.localStorage.getItem('harness.console.tenant') || ''; if (/^[a-z0-9][a-z0-9-]{0,127}$/.test(tenant)) state.tenant = tenant; } catch { /* Storage may be disabled. */ }

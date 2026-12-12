@@ -1,12 +1,16 @@
 # Harness Server
 
-Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.6.3**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
+Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.7.0**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
 
 服务集中存储 Markdown，客户端通过 HTTP 路由记忆、维护 Session/Workstream 和提交结果。本版使用 Rust 引擎，不执行原 agent-home Python 引擎。**v1 是有限协议，不承诺兼容旧 Python 的全部 flags、字段或行为。**
 
 QQ 机器人 / Pi 主 Agent 可通过独立执行记录API持久化调度摘要、任务/尝试状态和执行中检查点，支持来源消息去重、条件领取、重启读取及独立的结果回复状态。把 [Pi执行记录接入指南](docs/PI-EXECUTION-INTEGRATION.md) 交给机器人代码的Agent集成；设计与后续边界见 [执行记录设计](docs/EXECUTION-RECORDS.md)。服务不执行任务或自动重派，真实QQ/Pi接入尚未验证。
 
-## v0.6 首次接入、后台登录与多租户
+## v0.7 设备配对、后台登录与多租户
+
+**新设备推荐一次性配对（服务端和客户端均需 v0.7.0 或更高版本）**：在 `/admin` → **添加设备**，填写名称、勾选空间权限并生成接入码。在目标设备运行 `harness pair`，按提示隐藏粘贴即可。无需为每台新设备配置环境变量或重启服务。接入码 10 分钟内限用一次，不要发给 AI；可在后台取消未使用的码或撤销已配对设备。已有配置不会被覆盖。详见[设备配对与撤销](docs/AGENT-NAMESPACES.md#一次性配对新设备)。升级及备份注意事项见[版本说明](docs/releases/v0.7.0.md)。
+
+**从后台接入已有身份**：登录 `/admin` → **接入 Agent** → 选择身份和读写空间 → **复制接入命令**或**复制给 AI**。页面自动带上服务地址、当前租户和授权范围；填写项目 ID 后在项目根目录运行即可同时绑定。目标设备需单独注入 Agent 凭据，页面不会生成或复制令牌。详见[接入步骤与权限配置](docs/AGENT-NAMESPACES.md#从后台接入设备)。
 
 首次配置客户端时展示服务已授权的空间，选择默认写入空间及读取范围并保存；已有明确选择保持不变，非交互机器人通过参数完成配置。租户通过`--tenant`选择；租户选择不会产生访问权限，空间授权仍由对应租户核验。
 
@@ -193,7 +197,7 @@ harness --url http://127.0.0.1:8080 put --path '<文档路径>' --file /tmp/docu
 
 ## HTTP v1
 
-所有 `/v1` 路由都需要 `Authorization: Bearer <token>`。所有 POST/PUT 写请求还必须带 `Idempotency-Key`；JSON 请求使用 `Content-Type: application/json`。
+除一次性接入码兑换 `POST /v1/pair` 外，所有 `/v1` 路由都需要 `Authorization: Bearer <token>`。业务 POST/PUT 写请求还必须带 `Idempotency-Key`；JSON 请求使用 `Content-Type: application/json`。配对不使用原有令牌，兑换成功后不能重放。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |

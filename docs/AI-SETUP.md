@@ -26,7 +26,9 @@ harness --version
 
 ## 2. 配置连接和项目映射
 
-支持v0.6的客户端使用下面的统一入口，URL使用全局参数，token仍由已有执行环境注入。命令核验服务身份与授权后才原子合并配置，已有配置会留备份；空配置沿用服务凭据绑定的Agent ID，已有ID不自动改名；不注册身份、不生成空间、不保存token值：
+**新设备优先配对**：先确认 `harness pair --help` 可用，后台有「添加设备」。引导用户在正确租户中选择设备名称和最小空间权限，复制接入码，在目标设备自行运行 `harness pair` 并隐藏粘贴。不要让用户把码交给 AI，不读取 `.device` 文件。若已有配置，保留原配置，使用独立的 `--config`。配对后用同一配置运行 `harness doctor`、按需 `harness bind demo /path/to/demo`，跳过下方静态身份初始化和第 3 节。详见[配对和撤销](AGENT-NAMESPACES.md#一次性配对新设备)。
+
+**已有静态身份或旧服务**：使用下面的统一入口，URL 使用全局参数，token 由已有执行环境注入。命令核验服务身份与授权后才原子合并配置，已有配置会留备份；空配置沿用服务凭据绑定的 Agent ID，已有 ID 不自动改名；不注册身份、不生成空间、不保存 token 值：
 
 ```sh
 harness --url https://your-harness.example setup --token-env HARNESS_TOKEN --project demo --project-root /path/to/demo

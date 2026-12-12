@@ -29,6 +29,9 @@ pub struct Agent {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
+    // A deployed principal must never take over a restored or revoked device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paired: bool,
     pub read_namespaces: Vec<String>,
     pub write_namespaces: Vec<String>,
     pub default_read_namespaces: Vec<String>,
@@ -224,6 +227,7 @@ pub fn initialize(store: &mut Store, principals: &[Principal], managed: bool) ->
                 path("agents", id),
                 markdown(&Agent {
                     schema_version: 1,
+                    paired: false,
                     id: id.clone(),
                     name: id.clone(),
                     read_namespaces: reads,
@@ -265,7 +269,11 @@ pub fn space(docs: &Documents, id: &str) -> Result<Space> {
 }
 #[cfg(feature = "service")]
 pub fn agent(docs: &Documents, p: &Principal) -> Result<Agent> {
-    if let Some(id) = &p.agent_id {
+    agent_by_id(docs, p.agent_id.as_deref())
+}
+#[cfg(feature = "service")]
+pub(crate) fn agent_by_id(docs: &Documents, id: Option<&str>) -> Result<Agent> {
+    if let Some(id) = id {
         decode(
             docs.get(&path("agents", id))
                 .ok_or_else(|| Error::Forbidden("Agent尚未接入管理目录".into()))?,
@@ -273,6 +281,7 @@ pub fn agent(docs: &Documents, p: &Principal) -> Result<Agent> {
     } else {
         Ok(Agent {
             schema_version: 1,
+            paired: false,
             id: "legacy".into(),
             name: "Legacy client".into(),
             read_namespaces: vec!["shared".into()],
@@ -316,14 +325,18 @@ pub fn ensure(docs: &Documents, access: &Access, write: bool) -> Result<()> {
 }
 #[cfg(feature = "service")]
 pub fn discovery(docs: &Documents, p: &Principal) -> Result<Value> {
-    let a = agent(docs, p)?;
+    catalog(docs, p.agent_id.as_deref())
+}
+#[cfg(feature = "service")]
+pub(crate) fn catalog(docs: &Documents, id: Option<&str>) -> Result<Value> {
+    let a = agent_by_id(docs, id)?;
     let mut spaces = vec![];
     for ns in &a.read_namespaces {
         let s = space(docs, ns)?;
         spaces.push(json!({"id":s.id,"name":s.name,"description":s.description,"status":s.status,"read":true,"write":a.write_namespaces.contains(ns)&&s.status=="ACTIVE"}));
     }
     Ok(
-        json!({"agent_id":p.agent_id,"namespaces":spaces,"default_read_namespaces":a.default_read_namespaces,"default_write_namespace":a.default_write_namespace,"registry_version":1,"write_protocols":["v1","scoped-v2"]}),
+        json!({"agent_id":id,"namespaces":spaces,"default_read_namespaces":a.default_read_namespaces,"default_write_namespace":a.default_write_namespace,"registry_version":1,"write_protocols":["v1","scoped-v2"]}),
     )
 }
 fn current_hash(docs: &Documents, p: &str, expected: &str) -> Result<()> {
@@ -335,11 +348,51 @@ fn current_hash(docs: &Documents, p: &str, expected: &str) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "service")]
+pub(crate) fn new_device(docs: &Documents, a: &Agent) -> Result<(String, String)> {
+    let p = path("agents", &a.id);
+    if docs.contains_key(&p) {
+        return Err(conflict("设备身份已存在"));
+    }
+    let text = markdown(a)?;
+    validate_document(&p, &text)?;
+    if !a.paired
+        || a.default_write_namespace
+            .as_ref()
+            .is_none_or(|ns| !a.default_read_namespaces.contains(ns))
+    {
+        return Err(invalid("配对要求默认写入空间也在默认读取范围内"));
+    }
+    for ns in &a.read_namespaces {
+        if space(docs, ns)?.status != "ACTIVE" {
+            return Err(conflict("空间已归档，请重新选择后生成接入码"));
+        }
+    }
+    Ok((p, text))
+}
+
+#[cfg(feature = "service")]
+pub(crate) fn revoke_device(docs: &mut Documents, id: &str, expected: &str) -> Result<()> {
+    let p = path("agents", id);
+    current_hash(docs, &p, expected)?;
+    let mut a: Agent = decode(&docs[&p])?;
+    if !a.paired {
+        return Err(invalid("不能通过配对接口撤销静态凭据"));
+    }
+    a.read_namespaces.clear();
+    a.write_namespaces.clear();
+    a.default_read_namespaces.clear();
+    a.default_write_namespace = None;
+    docs.insert(p, markdown(&a)?);
+    Ok(())
+}
 pub(crate) fn audit(docs: &mut Documents, action: &str, target: &str) {
+    audit_as(docs, "administrator", action, target);
+}
+pub(crate) fn audit_as(docs: &mut Documents, actor: &str, action: &str, target: &str) {
     let now = chrono::Utc::now();
     let p = path("audit", &now.format("%Y-%m").to_string());
-    let event =
-        json!({"time":now.to_rfc3339(),"action":action,"actor":"administrator","target":target});
+    let event = json!({"time":now.to_rfc3339(),"action":action,"actor":actor,"target":target});
     docs.entry(p)
         .or_insert_with(|| "# Management audit\n".into())
         .push_str(&format!("{event}\n"));
@@ -419,6 +472,7 @@ pub fn mutate(docs: &mut Documents, operation: &str, id: &str, v: &Value) -> Res
             }
             let a = Agent {
                 schema_version: 1,
+                paired: decode::<Agent>(&docs[&p])?.paired,
                 id: id.into(),
                 name: c.name.trim().into(),
                 read_namespaces: c.read_namespaces,
@@ -494,7 +548,10 @@ pub fn overview(docs: &Documents, principals: &[Principal]) -> Result<Value> {
             break;
         }
     }
-    Ok(
-        json!({"namespaces":spaces,"agents":agents,"audit":events,"limits":{"documents":4096,"bytes":33554432,"route_namespaces":8,"audit_visible":50},"credentials":"Agent凭据由部署配置绑定；管理页面不签发或读取token"}),
-    )
+    Ok(json!({
+        "namespaces":spaces, "agents":agents, "audit":events,
+        "legacy_shared":principals.iter().any(|p| p.agent_id.is_none()),
+        "limits":{"documents":4096,"bytes":33554432,"route_namespaces":8,"audit_visible":50},
+        "credentials":"静态身份由部署配置绑定；配对设备使用独立凭据，后台不显示设备令牌"
+    }))
 }

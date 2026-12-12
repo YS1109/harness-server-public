@@ -6,6 +6,20 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 use subtle::ConstantTimeEq;
 
+pub(crate) fn device_identity<'a>(
+    hashes: &'a std::collections::BTreeMap<String, String>,
+    bearer: &str,
+) -> Option<&'a str> {
+    let hash = sha(bearer);
+    let mut matched = None;
+    for (id, expected) in hashes {
+        if hash.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1 {
+            matched = Some(id.as_str());
+        }
+    }
+    matched
+}
+
 #[derive(Clone)]
 pub struct Principal {
     pub agent_id: Option<String>,

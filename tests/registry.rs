@@ -125,6 +125,31 @@ async fn put(app: &Router, ns: &str, path: &str, content: String) {
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 #[tokio::test]
+async fn admin_can_distinguish_legacy_shared_from_named_credentials_without_disclosing_secrets() {
+    let (_dir, named) = setup();
+    let catalog = overview(&named).await;
+    assert_eq!(catalog["legacy_shared"], false);
+    assert_eq!(catalog["agents"][0]["credential_configured"], true);
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = api::router_with_admin(
+        Store::open(dir.path()).unwrap(),
+        harness_server::auth::legacy(vec![TOKEN.into()]),
+        Some(ADMIN.into()),
+    )
+    .unwrap();
+    let legacy_catalog = overview(&legacy).await;
+    assert_eq!(legacy_catalog["legacy_shared"], true);
+    assert_eq!(legacy_catalog["agents"], json!([]));
+    for result in [catalog, legacy_catalog] {
+        let text = result.to_string();
+        for secret in [TOKEN, ADMIN] {
+            assert!(!text.contains(secret));
+            assert!(!text.contains(&document::sha(secret)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn server_creates_ids_and_empty_agents_discover_without_auto_registration() {
     let (_dir, app) = setup();
     let (s, v) = call(

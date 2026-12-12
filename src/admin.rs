@@ -30,6 +30,11 @@ pub(crate) fn router(app: App) -> Router {
         .route("/admin/api/namespaces", post(create))
         .route("/admin/api/namespaces/{id}", put(update_space))
         .route("/admin/api/agents/{id}", put(update_agent))
+        .route("/admin/api/pairings", post(crate::pairing::issue))
+        .route(
+            "/admin/api/pairings/{id}/revoke",
+            post(crate::pairing::revoke),
+        )
         .route("/admin/api/documents", get(documents))
         .route("/admin/api/document", get(document).put(update_document))
         .route("/admin/api/document/preview", post(preview_document))
@@ -255,14 +260,19 @@ async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Respo
 }
 async fn overview(State(app): State<App>) -> Result<Json<Value>> {
     tokio::task::spawn_blocking(move || {
+        let mut pairings = app.pairings.lock().map_err(|_| invalid("配对状态不可用"))?;
         let store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
-        Ok(Json(registry::overview(
-            &store.state.documents,
-            &app.principals,
-        )?))
+        Ok(Json(pairings.overview(&app, &store)?))
     })
     .await
     .map_err(|_| invalid("管理读取失败"))?
+}
+pub(crate) fn mutation_key(h: &axum::http::HeaderMap) -> Result<String> {
+    let key = h
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| invalid("管理写入必须提供Idempotency-Key"))?;
+    namespace::receipt_key("admin", Some("administrator"), key)
 }
 async fn mutation(
     app: App,
@@ -271,16 +281,18 @@ async fn mutation(
     h: axum::http::HeaderMap,
     v: Value,
 ) -> Result<Json<Value>> {
-    let key = h
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| invalid("管理写入必须提供Idempotency-Key"))?;
-    let key = namespace::receipt_key("admin", Some("administrator"), key)?;
+    let key = mutation_key(&h)?;
     tokio::task::spawn_blocking(move || {
         let mut store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
         let request = json!({"command":operation,"target":id,"request":v});
         store
-            .transact(&key, &request, |state| {
+            .transact_with_devices(&key, &request, |state, devices| {
+                if operation == "agent-update"
+                    && !devices.contains_key(&id)
+                    && registry::agent_by_id(&state.documents, Some(&id)).is_ok_and(|a| a.paired)
+                {
+                    return Err(crate::error::conflict("设备已失效，请重新配对"));
+                }
                 registry::mutate(&mut state.documents, operation, &id, &v)
             })
             .map(Json)

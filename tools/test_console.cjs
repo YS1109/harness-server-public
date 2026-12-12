@@ -64,6 +64,7 @@ class Node {
   requestSubmit() { return this.dispatch('submit'); }
   reset() { this.querySelectorAll('input, textarea, select').forEach((control) => { control._value = undefined; control.checked = control.attrs.checked !== undefined; }); }
   focus() { this.focused = true; }
+  select() { this.selectedText = true; }
   showModal() { this.open = true; }
   close() { this.open = false; }
 }
@@ -84,6 +85,8 @@ function setup(session = new Map(), preferences = new Map(), options = {}) {
   doc.getElementById = (id) => { assert(ids.has(id), `missing HTML element: ${id}`); return ids.get(id); };
   doc.createElement = (tag) => new Node(tag);
   const calls = []; const window = new Node('window'); window.confirm = () => true;
+  window.location = { origin: 'https://harness.example:8443' };
+  window.navigator = { clipboard: { writeText: async (value) => { window.copied = value; } } };
   window.sessionStorage = { getItem: (key) => session.get(key) ?? null, setItem: (key, value) => session.set(key, value), removeItem: (key) => session.delete(key) };
   window.localStorage = { getItem: (key) => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value), removeItem: (key) => preferences.delete(key) };
   const fetch = (path, options) => new Promise((resolveRequest, reject) => {
@@ -94,13 +97,14 @@ function setup(session = new Map(), preferences = new Map(), options = {}) {
     if (path === '/admin/api/logout' && !fixtureOptions.manualLogout) queueMicrotask(() => call.reply({ authenticated: false }));
   });
   const fixtureOptions = options;
-  const context = vm.createContext({ document: doc, window, fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, crypto: { randomUUID } });
+  const clock = options.clock || { setTimeout: (callback, delay) => setTimeout(callback, delay).unref() };
+  const context = vm.createContext({ document: doc, window, fetch, AbortController, URLSearchParams, clearTimeout, crypto: { randomUUID }, ...clock });
   vm.runInContext(script, context);
   return { $: doc.getElementById, calls, window, preferences, session, async fire(id, type = 'click', fields) { const result = doc.getElementById(id).dispatch(type, fields); await tick(); return result; } };
 }
 const overview = {
   namespaces: [{ id: 'shared', name: '公共', status: 'ACTIVE', sha256: 'namespace-sha' }, { id: 'device', name: '设备', status: 'ACTIVE' }],
-  agents: [{ id: 'agent', name: 'Agent', sha256: 'agent-sha', read_namespaces: ['shared'], write_namespaces: ['shared'], default_read_namespaces: ['shared'], default_write_namespace: 'shared' }],
+  agents: [{ id: 'agent', name: 'Agent', credential_configured: true, sha256: 'agent-sha', read_namespaces: ['shared'], write_namespaces: ['shared'], default_read_namespaces: ['shared'], default_write_namespace: 'shared' }],
 };
 const runtime = { routing_evaluation: { latest: null }, sample_at: '2026-10-15T01:00:00Z', cache_age_seconds: 4, cache_hit: true, version: 'test', uptime_seconds: 42, window_days: 30, storage: { documents: 0, document_limit: 4096, disk_bytes: null }, metrics: { observed_calls: 0, handler_ms_p50: null, returned_characters: null }, metrics_scope: '仅业务处理器', net_benefit: '尚未测量', namespaces: [] };
 const editableDocument = { namespace:'shared',path:'memory/project/demo.md',kind:'project',editable:true,status:'ACTIVE',verified_at:'unknown',content:'# Before',sha256:'old-sha',budget:{used:8,limit:2000,unit:'Unicode characters'} };
@@ -112,7 +116,7 @@ async function openEditable(ui, source=editableDocument) {
   last(ui,'/document?namespace=shared').reply(source); await reading;
   await ui.$('preview-actions').querySelector('button').click();
 }
-async function login(ui, { token = false, remember = false, reauth = false } = {}) {
+async function login(ui, { token = false, remember = false, reauth = false, catalog = overview } = {}) {
   await tick();
   ui.$('token-mode').checked = token; await ui.fire('token-mode', 'change');
   ui.$('remember-login').checked = remember;
@@ -120,12 +124,439 @@ async function login(ui, { token = false, remember = false, reauth = false } = {
   else { ui.$('admin-username').value = 'administrator'; ui.$('admin-password').value = fixturePassword; }
   const pending = ui.fire('login-form', 'submit');
   await tick(); last(ui, '/admin/api/login').reply({ authenticated: true }); await tick();
-  last(ui, '/admin/api/overview').reply(overview); await tick();
+  last(ui, '/admin/api/overview').reply(catalog); await tick();
   if (reauth) { await pending; return; }
   assert.equal(ui.calls.at(-1).path, '/admin/api/runtime?days=30');
   ui.calls.at(-1).reply(runtime); await pending;
 }
 function last(ui, fragment) { const call = ui.calls.at(-1); assert(call.path.includes(fragment), call.path); return call; }
+
+const pairingCatalog = { ...overview, pairing_enabled: true, pending_pairings: [] };
+const deviceGrants = { name: '工作电脑', read_namespaces: ['device'], write_namespaces: ['device'], default_read_namespaces: ['device'], default_write_namespace: 'device' };
+const device = { ...deviceGrants, id: `device-${randomUUID()}`, sha256: 'pending-sha' };
+const activeDevice = { ...device, device_status: 'active', credential_configured: true, sha256: 'active-sha' };
+const revokedDevice = { ...activeDevice, device_status: 'revoked', credential_configured: false, sha256: 'revoked-sha' };
+function receipt() {
+  const { name, id, sha256 } = device;
+  return { name, id, sha256, code: 'ab'.repeat(32), expires_at: new Date(Date.now() + 600000).toISOString() };
+}
+async function chooseSpace(ui, id, role, checked = true) {
+  const input = ui.$('pairing-spaces').querySelector(`[data-namespace="${id}"]`).querySelector(`[data-role="${role}"]`);
+  assert(!input.disabled);
+  input.checked = checked; await input.dispatch('change');
+}
+async function fillDevice(ui, entry = 'access-pair') {
+  await ui.fire(entry);
+  assert(ui.$('pairing-dialog').open);
+  ui.$('pairing-name').value = ` ${device.name} `;
+  await chooseSpace(ui, 'device', 'write');
+}
+async function finishPairing(ui, submitting, result, grants = device) {
+  last(ui, '/admin/api/pairings').reply(result); await tick();
+  last(ui, '/overview').reply({ ...pairingCatalog, pending_pairings: [{ ...grants, expires_at: result.expires_at }] });
+  await submitting;
+}
+
+test('pairing: explicit feature and secure origin required, active spaces only, one write click and bounded reads', async () => {
+  const legacy = setup(); await login(legacy);
+  assert(legacy.$('runtime-pair').hidden && legacy.$('access-pair').hidden);
+  await legacy.fire('runtime-pair'); assert(!legacy.$('pairing-dialog').open);
+  const ui = setup(); const catalog = structuredClone(pairingCatalog);
+  catalog.namespaces.push({ id: 'old', name: '归档', status: 'ARCHIVED' });
+  for (let index = 0; index < 7; index++) catalog.namespaces.push({ id: `extra-${index}`, name: `Extra ${index}`, status: 'ACTIVE' });
+  await login(ui, { catalog });
+  assert(!ui.$('runtime-pair').hidden && !ui.$('access-pair').hidden);
+  const before = ui.calls.length;
+  for (const origin of ['http://lan.example', 'http://localhost.example', 'http://127.0.0.1.example', 'https://x.example?tenant=other']) {
+    ui.window.location.origin = origin; await ui.fire('runtime-pair');
+    assert(!ui.$('pairing-dialog').open); assert.match(ui.$('notice').textContent, /HTTPS/);
+  }
+  ui.window.location.origin = 'http://127.0.0.1:8080';
+  await ui.fire('runtime-pair');
+  assert(!ui.$('pairing-spaces').querySelector('[data-namespace="old"]'));
+  assert(ui.$('pairing-spaces').querySelectorAll('input').every((input) => !input.checked));
+  assert(ui.$('pairing-submit').disabled);
+  ui.$('pairing-name').value = device.name;
+  await chooseSpace(ui, 'shared', 'read');
+  await ui.fire('pairing-form', 'submit'); assert.match(ui.$('pairing-error').textContent, /可写/);
+  await chooseSpace(ui, 'device', 'write');
+  assert.equal(ui.$('pairing-default-write').value, 'device');
+  assert(ui.$('pairing-default-field').hidden);
+  for (let index = 0; index < 7; index++) await chooseSpace(ui, `extra-${index}`, 'read');
+  assert(ui.$('pairing-submit').disabled); await ui.fire('pairing-form', 'submit');
+  assert.match(ui.$('pairing-error').textContent, /8/);
+  assert.equal(ui.calls.length, before);
+  await chooseSpace(ui, 'extra-6', 'read', false);
+  await chooseSpace(ui, 'extra-0', 'write');
+  assert(!ui.$('pairing-default-field').hidden);
+  ui.$('pairing-default-write').value = 'extra-0'; await ui.fire('pairing-default-write', 'change');
+  const saving = ui.fire('pairing-form', 'submit'); await tick();
+  const post = last(ui, '/pairings'); const payload = JSON.parse(post.options.body);
+  assert.deepEqual(payload.write_namespaces, ['device', 'extra-0']);
+  assert.equal(payload.default_write_namespace, 'extra-0');
+  assert.deepEqual(payload.default_read_namespaces, payload.read_namespaces);
+  assert.equal(payload.default_read_namespaces.length, 8);
+  assert.equal(payload.default_read_namespaces[0], 'extra-0');
+  post.reply({ error: receipt().code }, 400); await saving;
+  assert.match(ui.$('pairing-error').textContent, /400/);
+  assert(!ui.$('workspace').textContent.includes(receipt().code));
+  assert(!ui.$('pairing-dialog').textContent.includes(receipt().code));
+  await ui.fire('pairing-cancel'); assert(!ui.$('pairing-dialog').open);
+});
+
+test('pairing: scoped POST from home, only copy the full code, manual fallback and dismissal leave no secret', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-one']]));
+  await login(ui, { catalog: pairingCatalog }); await fillDevice(ui, 'runtime-pair');
+  const submitting = ui.fire('pairing-form', 'submit'); await tick();
+  const post = last(ui, '/admin/api/pairings');
+  assert.equal(post.path, '/admin/api/pairings'); assert.equal(post.options.method, 'POST');
+  assert.equal(post.options.headers['X-Harness-Tenant'], 'team-one');
+  assert(post.options.headers['Idempotency-Key']); assert.equal(post.options.cache, 'no-store');
+  assert.deepEqual(JSON.parse(post.options.body), deviceGrants);
+  await ui.fire('pairing-form', 'submit'); assert.equal(ui.calls.at(-1), post);
+  const result = receipt(); await finishPairing(ui, submitting, result);
+  assert(!ui.$('agents-view').hidden); assert(!ui.$('pending-pairings').hidden);
+  assert.match(ui.$('pairing-list').textContent, /工作电脑.*到期.*取消配对/);
+  assert.match(ui.$('pairing-result').textContent, /一次.*10 分钟/s);
+  assert.equal(ui.$('pairing-result').querySelector('code').textContent, 'harness pair');
+  assert.match(ui.$('pairing-result').textContent, /隐藏.*AI.*命令历史/s);
+  assert.equal(ui.$('pairing-code').value, ''); assert.equal(ui.window.copied, undefined);
+  const expected = `hp1.${result.code}.team-one.https://harness.example:8443`;
+  await ui.fire('pairing-copy'); assert.equal(ui.window.copied, expected);
+  ui.window.navigator.clipboard.writeText = async () => { throw new Error('blocked'); };
+  await ui.fire('pairing-copy'); assert.equal(ui.$('pairing-code').value, expected);
+  assert(ui.$('pairing-code').selectedText);
+  await ui.fire('pairing-dialog', 'cancel');
+  assert.equal(ui.$('pairing-code').value, ''); assert(!ui.$('pairing-dialog').open);
+  await ui.fire('pairing-copy'); assert.equal(ui.$('pairing-code').value, '');
+  await ui.window.dispatch('beforeunload');
+  assert(!JSON.stringify([...ui.session, ...ui.preferences, ...ui.calls]).includes(result.code));
+  assert(!ui.$('workspace').textContent.includes(result.code));
+  assert(!ui.$('pairing-dialog').textContent.includes(result.code));
+});
+
+test('pairing: lost and malformed replies preserve the same key and body; single tenant and loopback are explicit', async () => {
+  const ui = setup(); ui.window.location.origin = 'http://[::1]:8080';
+  await login(ui, { catalog: pairingCatalog }); await ui.fire('global-agents'); await fillDevice(ui);
+  let saving = ui.fire('pairing-form', 'submit'); await tick();
+  const first = last(ui, '/pairings'); first.reject(new Error('lost')); await saving;
+  assert(!ui.$('pending-banner').hidden && !ui.$('pairing-dialog').open);
+  assert(ui.$('access-pair').disabled);
+  saving = ui.fire('retry-mutation'); await tick();
+  last(ui, '/pairings').reply({ ...receipt(), code: 'A'.repeat(64) }); await saving;
+  assert(!ui.$('pending-banner').hidden); assert(!ui.$('pairing-dialog').open);
+  saving = ui.fire('retry-mutation'); await tick();
+  for (const retry of ui.calls.slice(-2)) {
+    assert.equal(retry.options.body, first.options.body);
+    assert.equal(retry.options.headers['Idempotency-Key'], first.options.headers['Idempotency-Key']);
+  }
+  const result = receipt(); await finishPairing(ui, saving, result);
+  await ui.fire('pairing-copy');
+  assert.equal(ui.window.copied, `hp1.${result.code}..http://[::1]:8080`);
+  assert(ui.$('pending-banner').hidden); assert(!ui.$('pairing-loopback').hidden);
+  const refreshing = ui.fire('pairing-done'); await tick();
+  assert(!ui.$('pairing-dialog').open);
+  last(ui, '/overview').reply({ ...pairingCatalog, agents: [...overview.agents, activeDevice] }); await refreshing;
+  assert.equal(ui.$('access-id').textContent, device.id);
+  assert(ui.$('pending-pairings').hidden); assert.match(ui.$('access-issue').textContent, /已配对/);
+  assert.equal(ui.$('access-command').textContent, '');
+});
+
+test('pairing: successful cancellation removes the pending row without revoking a static identity', async () => {
+  const ui = setup();
+  const pending = { ...device, expires_at: receipt().expires_at };
+  await login(ui, { catalog: { ...pairingCatalog, pending_pairings: [pending] } });
+  await ui.fire('global-agents');
+  const cancel = ui.$('pairing-list').querySelector('button');
+  const cancelling = cancel.click(); await tick();
+  assert(cancel.disabled);
+  last(ui, `/pairings/${device.id}/revoke`).reply({ id: device.id, revoked: true }); await tick();
+  last(ui, '/overview').reply(pairingCatalog); await cancelling;
+  assert(ui.$('pending-pairings').hidden); assert.equal(ui.$('pairing-list').children.length, 0);
+  assert.match(ui.$('notice').textContent, /取消配对.*已完成/);
+  const count = ui.calls.length; await ui.fire('access-revoke'); assert.equal(ui.calls.length, count);
+});
+
+test('pairing: after a 401 only explicit retry in the same tenant can issue a code', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-one']]));
+  await login(ui, { catalog: pairingCatalog }); await fillDevice(ui, 'runtime-pair');
+  const creating = ui.fire('pairing-form', 'submit'); await tick();
+  const first = last(ui, '/pairings'); first.reply({}, 401); await creating;
+  assert(!ui.$('pairing-dialog').open); assert(ui.$('admin-tenant').disabled);
+  ui.$('admin-tenant').value = 'other'; await ui.fire('admin-tenant', 'change');
+  assert.equal(ui.$('admin-tenant').value, 'team-one');
+  await login(ui, { catalog: pairingCatalog, reauth: true });
+  assert(!ui.$('pairing-dialog').open); assert(!ui.$('pending-banner').hidden);
+  const retrying = ui.fire('retry-mutation'); await tick();
+  const retry = last(ui, '/pairings');
+  assert.equal(retry.options.headers['X-Harness-Tenant'], 'team-one');
+  assert.equal(retry.options.headers['Idempotency-Key'], first.options.headers['Idempotency-Key']);
+  assert.equal(retry.options.body, first.options.body);
+  await finishPairing(ui, retrying, receipt());
+  await ui.fire('pairing-copy'); assert.match(ui.window.copied, /\.team-one\.https:/);
+  await ui.fire('pairing-close');
+});
+
+test('pairing: cancel uses pending SHA, confirmation, replay and conflict refresh; active and revoked are never static', async () => {
+  const ui = setup();
+  const pending = { ...device, expires_at: receipt().expires_at };
+  await login(ui, { catalog: { ...pairingCatalog, pending_pairings: [pending] } });
+  await ui.fire('global-agents');
+  const cancel = ui.$('pairing-list').querySelector(`[data-cancel-pairing="${device.id}"]`);
+  const before = ui.calls.length;
+  ui.window.confirm = () => false; await cancel.click(); assert.equal(ui.calls.length, before);
+  ui.window.confirm = (message) => message.includes(device.id);
+  let saving = cancel.click(); await tick();
+  const first = last(ui, `/pairings/${device.id}/revoke`);
+  assert.equal(first.options.method, 'POST'); assert.deepEqual(JSON.parse(first.options.body), { expected_sha256: device.sha256 });
+  assert(first.options.headers['Idempotency-Key']); first.reply({}, 502); await saving;
+  saving = ui.fire('retry-mutation'); await tick();
+  const retry = last(ui, '/revoke');
+  assert.equal(retry.options.body, first.options.body);
+  assert.equal(retry.options.headers['Idempotency-Key'], first.options.headers['Idempotency-Key']);
+  retry.reply({}, 409); await tick();
+  const paired = { ...pairingCatalog, agents: [...overview.agents, activeDevice] };
+  last(ui, '/overview').reply(paired); await saving;
+  assert(ui.$('pending-pairings').hidden); assert.match(ui.$('notice').textContent, /版本冲突/);
+  const count = ui.calls.length; await cancel.dispatch('click'); assert.equal(ui.calls.length, count);
+  assert.match(ui.$('access-command').textContent, /HARNESS_TOKEN/);
+  assert(ui.$('access-revoke').hidden);
+  await ui.$('agents-list').children[1].click();
+  assert.match(ui.$('access-issue').textContent, /已配对/);
+  assert(ui.$('access-builder').hidden && ui.$('access-token-help').hidden);
+  assert.equal(ui.$('access-command').textContent, '');
+  await ui.fire('copy-guide'); assert.equal(ui.window.copied, undefined);
+  await ui.fire('access-edit'); assert(ui.$('agent-dialog').open);
+  saving = ui.fire('agent-form', 'submit'); await tick();
+  const edit = last(ui, `/agents/${device.id}`);
+  assert.equal(JSON.parse(edit.options.body).expected_sha256, activeDevice.sha256);
+  edit.reply({}); await tick(); last(ui, '/overview').reply(paired); await saving;
+  assert(!ui.$('access-revoke').hidden && !ui.$('access-revoke').disabled);
+  ui.window.confirm = () => false; const noRevoke = ui.calls.length;
+  await ui.fire('access-revoke'); assert.equal(ui.calls.length, noRevoke);
+  ui.window.confirm = () => true;
+  saving = ui.fire('access-revoke'); await tick();
+  const revoke = last(ui, `/pairings/${device.id}/revoke`);
+  assert.notEqual(revoke.options.headers['Idempotency-Key'], first.options.headers['Idempotency-Key']);
+  assert.deepEqual(JSON.parse(revoke.options.body), { expected_sha256: activeDevice.sha256 });
+  revoke.reply({ id: device.id, revoked: true }); await tick();
+  const spaces = structuredClone(overview.namespaces);
+  spaces[1].members = [{ id: device.id, name: device.name, read: true, write: true }];
+  last(ui, '/overview').reply({ ...paired, namespaces: spaces, agents: [...overview.agents, revokedDevice] }); await saving;
+  assert.match(ui.$('access-issue').textContent, /已撤销/);
+  assert(ui.$('access-revoke').hidden && ui.$('access-edit').hidden);
+  await ui.fire('access-edit'); assert(!ui.$('agent-dialog').open);
+  assert.equal(ui.$('access-command').textContent, '');
+  const opening = ui.$('namespace-list').children[1].click(); await tick();
+  last(ui, '/documents?').reply({ documents: [] }); await opening;
+  assert(!ui.$('members-body').querySelector('button')); assert.match(ui.$('members-body').textContent, /已撤销/);
+  assert(!ui.$('member-agent').options.some((option) => option.value === device.id));
+});
+
+test('pairing: expiry timer clears manual text and a late clipboard rejection cannot restore it', async () => {
+  let now = Date.now(); let expire;
+  const clock = {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(callback, delay) {
+      if (delay === 20000) return setTimeout(callback, delay);
+      assert.equal(delay, 60000); expire = callback;
+    },
+  };
+  const ui = setup(new Map(), new Map(), { clock });
+  await login(ui, { catalog: pairingCatalog }); await fillDevice(ui, 'runtime-pair');
+  const saving = ui.fire('pairing-form', 'submit'); await tick();
+  await finishPairing(ui, saving, { ...receipt(), expires_at: new Date(now + 60000).toISOString() });
+  ui.window.navigator.clipboard.writeText = async () => { throw new Error('clipboard'); };
+  await ui.fire('pairing-copy'); assert.match(ui.$('pairing-code').value, /^hp1\./);
+  let rejectCopy;
+  ui.window.navigator.clipboard.writeText = () => new Promise((resolveCopy, reject) => { rejectCopy = reject; });
+  const copying = ui.fire('pairing-copy'); await tick();
+  now += 60000; expire(); rejectCopy(new Error('denied')); await copying;
+  assert.equal(ui.$('pairing-code').value, ''); assert(!ui.$('pairing-dialog').open);
+  assert.match(ui.$('notice').textContent, /已失效/);
+});
+
+test('pairing: page hide, session expiry and unconfirmed logout erase the code before any later callbacks', async () => {
+  for (const action of ['pagehide', 'expiry', 'logout']) {
+    const ui = setup(new Map(), new Map(), { manualLogout: true });
+    await login(ui, { catalog: pairingCatalog }); await fillDevice(ui, 'runtime-pair');
+    const saving = ui.fire('pairing-form', 'submit'); await tick();
+    const result = receipt(); last(ui, '/pairings').reply(result); await tick();
+    const refresh = last(ui, '/overview');
+    ui.window.navigator.clipboard.writeText = async () => { throw new Error('denied'); };
+    await ui.fire('pairing-copy'); assert(ui.$('pairing-code').value.includes(result.code));
+    if (action === 'expiry') refresh.reply({}, 401);
+    else {
+      if (action === 'logout') {
+        const leaving = ui.fire('logout'); await tick();
+        assert.equal(ui.$('pairing-code').value, '');
+        last(ui, '/logout').reject(new Error('offline')); await leaving;
+      } else await ui.window.dispatch('pagehide');
+      refresh.reply({ ...pairingCatalog, pending_pairings: [device] });
+    }
+    await saving; await ui.fire('pairing-copy');
+    assert.equal(ui.$('pairing-code').value, ''); assert(!ui.$('pairing-dialog').open);
+    if (action === 'expiry') {
+      await login(ui, { reauth: true, catalog: pairingCatalog });
+      assert(!ui.$('pairing-dialog').open); assert.equal(ui.$('pairing-code').value, '');
+    }
+  }
+});
+
+test('pairing: a late create response cannot reopen a dismissed dialog or cross a login boundary', async () => {
+  for (const action of ['close', 'logout']) {
+    const ui = setup(); await login(ui, { catalog: pairingCatalog }); await fillDevice(ui, 'runtime-pair');
+    const saving = ui.fire('pairing-form', 'submit'); await tick();
+    let decode; last(ui, '/pairings').reply(() => new Promise((done) => { decode = done; })); await tick();
+    if (action === 'logout') { await ui.fire('logout'); await login(ui, { catalog: pairingCatalog }); }
+    else await ui.fire('pairing-close');
+    decode(receipt()); await tick();
+    if (action === 'close') last(ui, '/overview').reply({ ...pairingCatalog, pending_pairings: [device] });
+    await saving; await ui.fire('pairing-copy');
+    assert.equal(ui.window.copied, undefined); assert(!ui.$('pairing-dialog').open);
+    assert.equal(ui.$('pairing-code').value, '');
+  }
+});
+
+test('access: scoped setup and AI instructions are local, bounded, credential-free and fail closed on stale data', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-one']]));
+  const catalog = structuredClone(overview);
+  const agent = catalog.agents[0];
+  agent.name = 'Do not copy this display name'; agent.read_namespaces.push('device');
+  agent.write_namespaces.push('device'); agent.default_write_namespace = 'device';
+  agent.default_read_namespaces = ['device', 'shared'];
+  await login(ui, { token:true, catalog });
+  const calls = ui.calls.length;
+  await ui.fire('runtime-access');
+  ui.$('access-project').value = 'demo-01'; await ui.fire('access-project', 'input');
+  await ui.fire('copy-setup');
+  const cmd = 'harness --url https://harness.example:8443 --tenant team-one --agent-id agent --namespace device --read-namespaces device,shared setup --token-env HARNESS_TOKEN --project demo-01 --project-root .';
+  assert.equal(ui.window.copied, cmd);
+  await ui.fire('copy-guide');
+  assert(ui.window.copied.includes(cmd)); assert.match(ui.window.copied, /harness doctor/);
+  assert.doesNotMatch(ui.window.copied, /test-admin-token|Do not copy|agent-sha/);
+  assert(![...ui.session.values(), ...ui.preferences.values()].join('').includes('demo-01'));
+  const [shared, device] = ui.$('access-reads').querySelectorAll('input');
+  shared.checked = false; await shared.dispatch('change');
+  assert.match(ui.$('access-command').textContent, /--read-namespaces device setup/);
+  device.checked = false; await device.dispatch('change');
+  assert.equal(ui.$('access-command').textContent, '');
+  assert.match(ui.$('access-error').textContent, /1 至 8/);
+  shared.checked = true; await shared.dispatch('change');
+  assert.match(ui.$('access-scope-note').textContent, /未包含写入空间/);
+  ui.$('agent-search').value = 'no-results'; await ui.fire('agent-search', 'input');
+  assert(ui.$('access-detail').hidden); assert.equal(ui.$('access-command').textContent, '');
+  ui.$('agent-search').value = '设备'; await ui.fire('agent-search', 'input');
+  assert(!ui.$('access-detail').hidden);
+  ui.window.navigator.clipboard.writeText = async () => { throw new Error('blocked'); };
+  await ui.fire('copy-guide'); assert(ui.$('copy-manual').selectedText);
+  assert.match(ui.$('copy-manual').value, /harness --url/);
+  await ui.window.dispatch('offline'); await ui.window.dispatch('online');
+  assert.equal(ui.$('copy-manual').value, ''); assert.equal(ui.$('access-command').textContent, '');
+  assert.equal(ui.calls.length, calls, 'no registration, data write or background probe');
+  await ui.fire('logout'); assert.equal(ui.$('access-project').value, '');
+  assert.equal(ui.$('access-name').textContent, ''); assert.equal(ui.$('access-reads').children.length, 0);
+});
+
+test('access: reject unsafe command inputs, archived writes and ambiguous defaults; never silently choose shared', async () => {
+  const ui = setup(); const catalog = structuredClone(overview);
+  const agent = catalog.agents[0];
+  catalog.namespaces.push({ id:'past', name:'归档', status:'ARCHIVED' });
+  agent.read_namespaces = ['shared','device','past']; agent.write_namespaces = ['shared','device','past'];
+  agent.default_write_namespace = 'past';
+  await login(ui, { catalog }); await ui.fire('global-agents');
+  assert.deepEqual(ui.$('access-write').options.map((o) => o.value), ['', 'shared', 'device']);
+  assert.equal(ui.$('access-command').textContent, '');
+  assert.match(ui.$('access-issue').textContent, /归档/);
+  ui.$('access-write').value = 'device'; await ui.fire('access-write', 'change');
+  assert.match(ui.$('access-command').textContent, /--namespace device /);
+  const attempts = ['daily','foo; echo', '$(whoami)', '--help','a'.repeat(129)];
+  for (const candidate of attempts) {
+    ui.$('access-project').value = candidate; await ui.fire('access-project','input'); await ui.fire('copy-setup');
+    assert.equal(ui.$('access-command').textContent,''); assert.equal(ui.window.copied,undefined);
+  }
+  ui.$('access-project').value = '';
+  for (const origin of ['http://remote.example', 'https://example.test;echo','https://x.example?foo','https://a@b.example','https://a$(cmd)']) {
+    ui.window.location.origin = origin; await ui.fire('copy-setup');
+    assert.equal(ui.window.copied, undefined); assert.equal(ui.$('access-command').textContent,'');
+  }
+  ui.window.location.origin = 'http://[::1]:8080'; await ui.fire('copy-setup');
+  assert.match(ui.window.copied, /--url "http:\/\/\[::1\]:8080"/);
+  await ui.fire('access-edit');
+  assert(!ui.$('grant-target').options.some((o) => o.value === 'past'));
+  await ui.fire('agent-dialog','cancel');
+});
+
+test('access: credentials, read-only roles, eight-read budget and explicit legacy mode', async () => {
+  const ui = setup(); const catalog = structuredClone(overview);
+  const agent = catalog.agents[0];
+  for (let i = 0; i < 8; i++) {
+    catalog.namespaces.push({id:`extra-${i}`,name:`Extra ${i}`,status:'ACTIVE'});
+    agent.read_namespaces.push(`extra-${i}`);
+  }
+  agent.default_read_namespaces = agent.read_namespaces.slice(0,8);
+  catalog.agents.push({...agent,id:'removed',credential_configured:false}, {...agent,id:'reader',write_namespaces:[]});
+  await login(ui,{catalog}); await ui.fire('global-agents');
+  const ninth = ui.$('access-reads').querySelectorAll('input')[8];
+  ninth.checked = true; await ninth.dispatch('change'); assert.equal(ui.$('access-command').textContent,'');
+  await ui.$('agents-list').children[1].click(); assert.match(ui.$('access-issue').textContent,/凭据/);
+  assert.equal(ui.$('access-command').textContent,'');
+  await ui.$('agents-list').children[2].click(); assert.match(ui.$('access-issue').textContent,/只读/);
+  assert.equal(ui.$('access-command').textContent,'');
+  const empty = setup(); await login(empty, { catalog:{...overview,agents:[]} }); await empty.fire('global-agents');
+  assert(empty.$('access-builder').hidden); assert.equal(empty.$('access-command').textContent,'');
+  const legacy = setup(); await login(legacy,{catalog:{...overview,agents:[],legacy_shared:true}});
+  await legacy.fire('global-agents'); await legacy.fire('copy-setup');
+  assert.match(legacy.window.copied,/--namespace shared --read-namespaces shared setup/);
+  assert.doesNotMatch(legacy.window.copied,/--agent-id|--tenant/); assert(legacy.$('access-edit').hidden);
+});
+
+test('access: create a space, propose least privilege, save with CAS and refresh before exposing setup', async () => {
+  const ui = setup(); const catalog = structuredClone(overview);
+  const agent = catalog.agents[0];
+  agent.read_namespaces = []; agent.write_namespaces = []; agent.default_read_namespaces = []; agent.default_write_namespace = null;
+  await login(ui, { catalog }); await ui.fire('global-agents');
+  assert(ui.$('access-builder').hidden);
+  await ui.fire('access-create'); ui.$('namespace-name').value = '云端';
+  const saving = ui.fire('namespace-form', 'submit'); await tick();
+  const created = { id:'ns-new',name:'云端',status:'ACTIVE' };
+  last(ui,'/namespaces').reply({namespace:created}); await tick();
+  catalog.namespaces.push(created); last(ui,'/overview').reply(catalog); await saving;
+  assert(ui.$('agent-dialog').open); assert.equal(ui.$('grant-target').value,'ns-new');
+  const count = ui.calls.length;
+  ui.$('grant-shared').checked = true; await ui.fire('grant-apply');
+  assert.equal(ui.calls.length,count); assert.equal(ui.$('agent-default-write').value,'ns-new');
+  const submitted = ui.fire('agent-form','submit'); await tick();
+  const update = last(ui, '/agents/agent'); const payload = JSON.parse(update.options.body);
+  assert.deepEqual(payload.write_namespaces,['ns-new']); assert.deepEqual(payload.default_read_namespaces,['ns-new','shared']);
+  assert.equal(payload.expected_sha256,'agent-sha'); assert.equal(payload.default_write_namespace,'ns-new');
+  assert(update.options.headers['Idempotency-Key']);
+  update.reply({}); await tick(); assert.equal(ui.$('access-command').textContent,'');
+  last(ui,'/overview').reply({...catalog, agents:[{...agent,...payload,sha256:'new-sha'}]}); await submitted;
+  assert.match(ui.$('access-command').textContent,/--namespace ns-new --read-namespaces ns-new,shared /);
+  const refresh = ui.fire('refresh'); await tick(); last(ui,'/overview').reply({},503); await refresh;
+  assert.equal(ui.$('access-command').textContent,'');
+});
+
+test('access: member shortcut only preselects its space and does not remove or reorder previous grants', async () => {
+  const ui = setup(); const catalog = structuredClone(overview);
+  catalog.namespaces.push({id:'other',name:'Other',status:'ACTIVE'});
+  const agent = catalog.agents[0];
+  agent.read_namespaces = ['other', 'shared']; agent.default_read_namespaces = ['other','shared'];
+  await login(ui,{catalog});
+  const pending = ui.$('namespace-list').children[1].click(); await tick();
+  last(ui,'/documents?').reply({documents:[],total:0,remaining:0}); await pending;
+  await ui.fire('tab-members'); ui.$('member-agent').value = 'agent'; await ui.fire('member-agent','change');
+  const before = ui.calls.length; await ui.fire('member-grant');
+  assert.equal(ui.$('grant-target').value,'device');
+  assert.equal(ui.$('agent-default-write').value,'shared');
+  await ui.fire('grant-apply'); assert.equal(ui.calls.length,before);
+  const submitted = ui.fire('agent-form','submit'); await tick();
+  const op = last(ui,'/agents/agent'); const payload = JSON.parse(op.options.body);
+  assert.deepEqual(payload.default_read_namespaces,['other','shared','device']);
+  assert.deepEqual(payload.write_namespaces,['shared','device']); assert.equal(payload.default_write_namespace,'device');
+  op.reply({}); await tick(); last(ui,'/overview').reply(catalog); await submitted;
+});
 
 // Async event callbacks that intentionally do not return their read promise are flushed with tick.
 test('console: scoped reads, stale/failed filters, readonly detail and auth lifecycle', async () => {
@@ -195,7 +626,7 @@ test('console: pending mutation retains exact body/key; CAS conflict closes edit
   retry.reply({ error: 'conflict' }, 409); await tick(); last(ui, '/overview').reply(overview); await tick();
   last(ui, '/documents?').reply({ documents: [], total: 0, remaining: 0 }); await retrying;
   assert.equal(ui.$('pending-banner').hidden, true); assert.equal(ui.$('namespace-dialog').open, false); assert.match(ui.$('notice').textContent, /版本冲突/);
-  await ui.fire('global-agents'); const editAgent = ui.$('agents-list').querySelector('button'); await editAgent.click();
+  await ui.fire('global-agents'); await ui.fire('access-edit');
   const agentSaving = ui.fire('agent-form', 'submit'); await tick(); const agentWrite = last(ui, '/agents/agent');
   assert.equal(JSON.parse(agentWrite.options.body).expected_sha256, 'agent-sha');
   agentWrite.reply({}, 200); await tick(); last(ui, '/overview').reply(overview); await agentSaving;

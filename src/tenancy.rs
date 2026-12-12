@@ -291,11 +291,25 @@ pub fn router_with_tenants(data_root: &Path, mut tenants: Vec<Tenant>) -> Result
     tenants.sort_by(|a, b| a.id.cmp(&b.id));
     let mut stores = Vec::with_capacity(tenants.len());
     let mut roots = BTreeSet::new();
+    let mut credentials: BTreeSet<_> = tenants
+        .iter()
+        .flat_map(|t| {
+            t.principals
+                .iter()
+                .map(|p| sha(&p.token))
+                .chain(std::iter::once(sha(&t.admin_token)))
+        })
+        .collect();
     // Acquire every Store lock in the same order before initializing any application.
     for tenant in tenants {
         let store = Store::open(stores_root.join(&tenant.id))?;
         if !roots.insert(store.root().to_path_buf()) {
             return Err(invalid("Tenant Store roots must be distinct"));
+        }
+        for hash in store.device_hashes().values() {
+            if !credentials.insert(hash.clone()) {
+                return Err(invalid("Tenant device credentials must be distinct"));
+            }
         }
         stores.push((tenant, store));
     }

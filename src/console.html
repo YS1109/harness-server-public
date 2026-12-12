@@ -19,27 +19,24 @@
   <section id="login-view" class="login-view" aria-labelledby="login-title">
     <form id="login-form" class="login-card">
       <span class="eyebrow">HARNESS CONSOLE</span>
-      <h1 id="login-title">工作有迹可循</h1>
-      <p class="muted">查看服务运行与任务进展，管理知识空间和 Agent 授权。</p>
+      <h1 id="login-title">登录 Harness</h1>
+      <p class="muted">接入 Agent，管理知识空间，查看任务进展。</p>
       <label for="admin-tenant">租户 ID <span class="optional">可选</span></label>
       <input id="admin-tenant" name="tenant" type="text" maxlength="128" pattern="[a-z0-9][a-z0-9\-]{0,127}" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="独立服务可留空">
+      <label class="check-label" for="token-mode"><input id="token-mode" type="checkbox">使用管理员令牌登录</label>
       <div id="password-fields">
         <label for="admin-username">用户名</label>
         <input id="admin-username" name="username" type="text" required maxlength="128" autocomplete="username" spellcheck="false" autocapitalize="none">
         <label for="admin-password">密码</label>
         <input id="admin-password" name="password" type="password" required maxlength="1024" autocomplete="current-password">
       </div>
+      <div id="token-fields" hidden>
+        <label for="admin-token">管理员令牌</label>
+        <input id="admin-token" name="admin-token" type="password" disabled autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="不是 Agent 的访问令牌">
+        <p class="hint">验证后换成安全会话，浏览器不会保存原始令牌。</p>
+      </div>
       <label class="check-label" for="remember-login"><input id="remember-login" type="checkbox" name="remember">保持登录 30 天</label>
       <p class="hint login-hint">未勾选时，会话最长 12 小时。请只在自己的设备上保持登录。</p>
-      <details id="token-options" class="login-advanced">
-        <summary>高级：独立管理员令牌</summary>
-        <label class="check-label" for="token-mode"><input id="token-mode" type="checkbox">使用管理员令牌登录</label>
-        <div id="token-fields" hidden>
-          <label for="admin-token">管理员令牌</label>
-          <input id="admin-token" name="admin-token" type="password" disabled autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="输入管理员 Bearer token">
-          <p class="hint">验证后换成安全会话，浏览器不会保存原始令牌。</p>
-        </div>
-      </details>
       <button id="login-submit" class="primary" type="submit">登录控制台</button>
       <p id="login-state" class="hint" role="status" aria-live="polite"></p>
       <p id="login-error" class="error-text" role="alert"></p>
@@ -50,16 +47,18 @@
     <aside class="sidebar" aria-label="工作台导航">
       <nav class="workspace-nav" aria-label="工作台视图">
         <button id="nav-runtime" class="global-nav" type="button">运行概览</button>
+        <button id="global-agents" class="global-nav" type="button">Agent 接入</button>
         <button id="nav-documents" class="global-nav" type="button">知识文档</button>
         <button id="nav-diagnosis" class="global-nav" type="button">检索诊断</button>
         <button id="nav-handoffs" class="global-nav" type="button">最近交接</button>
         <button id="nav-executions" class="global-nav" type="button">执行任务</button>
       </nav>
-      <div class="sidebar-heading"><span>知识空间</span><button id="create-namespace" class="icon-button" type="button" aria-label="新建空间" title="新建空间">＋</button></div>
-      <label class="sr-only" for="namespace-search">搜索空间</label>
-      <input id="namespace-search" type="search" placeholder="搜索名称或 ID" autocomplete="off">
-      <nav id="namespace-list" class="namespace-list" aria-label="Namespace 列表"></nav>
-      <div class="sidebar-footer"><button id="global-agents" class="global-nav" type="button">Agent 管理 <span>全局</span></button><p>Markdown 为知识源<br>归档保留所有内容</p></div>
+      <div class="sidebar-heading"><button id="space-toggle" type="button" aria-expanded="true" aria-controls="space-browser">知识空间 <span id="space-count"></span></button><button id="create-namespace" class="icon-button" type="button" aria-label="新建空间" title="新建空间">＋</button></div>
+      <div id="space-browser">
+        <label class="sr-only" for="namespace-search">搜索空间</label>
+        <input id="namespace-search" type="search" placeholder="搜索名称或 ID" autocomplete="off">
+        <nav id="namespace-list" class="namespace-list" aria-label="Namespace 列表"></nav>
+      </div>
     </aside>
 
     <main id="main" class="main" tabindex="-1">
@@ -69,7 +68,9 @@
         <div class="button-row"><button id="retry-mutation" class="primary" type="button">重试原请求</button><button id="abandon-mutation" type="button">放弃重试</button></div>
       </div>
       <section id="runtime-view" aria-labelledby="runtime-title" hidden>
-        <div class="page-heading"><div><span class="eyebrow">RUNTIME</span><h1 id="runtime-title">运行概览</h1><p class="muted">查看服务用量与资源成本。数据按需读取，磁盘容量需单独读取。</p></div></div>
+        <div class="page-heading access-heading"><div><span class="eyebrow">OVERVIEW</span><h1 id="runtime-title">运行概览</h1><p id="access-summary" class="muted"></p></div>
+          <div class="button-row"><button id="runtime-access" class="primary" type="button">接入 Agent</button><button id="runtime-pair" class="primary" type="button" hidden>＋ 添加设备</button></div>
+        </div>
         <form id="runtime-filters" class="filters">
           <div><label for="runtime-namespace">统计空间</label><select id="runtime-namespace"><option value="">全部空间（全局）</option></select></div>
           <div><label for="runtime-days">统计窗口</label><select id="runtime-days"><option value="7">最近 7 天</option><option value="30" selected>最近 30 天</option><option value="90">最近 90 天</option></select></div>
@@ -141,17 +142,117 @@
           <div class="table-wrap" tabindex="0" role="region" aria-label="空间文档，可横向滚动"><table><caption class="sr-only">空间文档</caption><thead><tr><th scope="col">文档</th><th scope="col">类型</th><th scope="col">项目 / 状态</th><th scope="col">更新时间</th></tr></thead><tbody id="documents-body"></tbody></table></div>
           <div class="pagination"><span id="page-label"></span><div class="button-row"><button id="previous-page" type="button">上一页</button><button id="next-page" type="button">下一页</button></div></div>
         </section>
-        <section id="panel-members" class="tab-panel" role="tabpanel" aria-labelledby="tab-members" hidden><div class="section-heading"><h2>空间成员</h2><p class="muted">权限由 Agent 的空间授权决定，可在下方打开 Agent 编辑。</p></div><div class="table-wrap"><table><caption class="sr-only">空间成员权限</caption><thead><tr><th scope="col">Agent</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">管理</th></tr></thead><tbody id="members-body"></tbody></table></div></section>
+        <section id="panel-members" class="tab-panel" role="tabpanel" aria-labelledby="tab-members" hidden>
+          <div class="section-line"><h2>空间成员</h2><div class="button-row" id="member-setup"><label for="member-agent" class="sr-only">选择要添加的 Agent</label><select id="member-agent"></select><button type="button" id="member-grant">配置成员权限</button></div></div>
+          <div class="table-wrap"><table><caption class="sr-only">空间成员权限</caption><thead><tr><th scope="col">Agent</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">管理</th></tr></thead><tbody id="members-body"></tbody></table></div>
+        </section>
         <section id="panel-audit" class="tab-panel" role="tabpanel" aria-labelledby="tab-audit" hidden><div class="section-heading"><h2>操作记录</h2><p class="muted">展示服务返回的最近管理记录，当前空间相关记录优先。</p></div><div id="audit-table"></div></section>
       </section>
-      <section id="agents-view" hidden><div class="page-heading"><div><span class="eyebrow">GLOBAL ACCESS</span><h1>Agent 管理</h1><p class="muted">集中配置空间权限与默认读写范围。</p></div><span id="agent-count" class="badge"></span></div><div class="info-box">Agent 凭据由部署配置注册。这里仅管理已有、已绑定凭据的 Agent；新增身份请更新服务部署配置。</div><div id="agents-list" class="agent-grid"></div><details class="limits"><summary>服务限制</summary><pre id="limits-text"></pre></details></section>
+      <section id="agents-view" aria-labelledby="access-title" hidden>
+        <div class="page-heading access-heading"><div><span class="eyebrow">AGENT ACCESS</span><h1 id="access-title">Agent 接入</h1><p id="access-intro" class="muted"></p></div>
+          <div class="button-row"><button type="button" id="access-create">＋ 新建空间</button><button id="access-pair" class="primary" type="button" hidden>＋ 添加设备</button></div>
+        </div>
+        <section id="pending-pairings" aria-labelledby="pending-pairings-title" hidden>
+          <div class="section-line"><h2 id="pending-pairings-title">待配对</h2><span class="hint">接入码无法找回。遗失请取消后重新添加。</span></div>
+          <div id="pairing-list"></div>
+        </section>
+        <div class="access-layout">
+          <section class="roster">
+            <div class="section-line"><h2>选择身份</h2><span id="agent-count" class="hint"></span></div>
+            <label class="sr-only" for="agent-search">搜索 Agent 或空间</label>
+            <input id="agent-search" type="search" placeholder="搜索 Agent 或空间" autocomplete="off">
+            <div id="agents-list" aria-label="Agent 列表"></div>
+            <details class="setup-help"><summary>如何配置静态身份？</summary>
+              <p>新身份需要管理员在部署的 auth.json 中绑定 Agent ID 和独立凭据环境变量，注入凭据并重启服务。回到这里刷新、分配空间。仅修改空间权限无需重启。</p>
+              <a href="https://github.com/YS1109/harness-server-public/blob/main/docs/AGENT-NAMESPACES.md" target="_blank" rel="noopener noreferrer">查看身份配置指南 ↗</a>
+            </details>
+          </section>
+          <p id="access-pick" class="info-box" hidden>请从搜索结果中选择身份，或清空搜索条件。</p>
+          <section id="access-detail" class="access-detail" aria-labelledby="access-name">
+            <div class="section-line"><div><h2 id="access-name"></h2><code id="access-id"></code></div>
+              <div class="button-row"><button id="access-edit" data-edit-agent type="button">编辑权限</button><button id="access-revoke" class="destructive" type="button" hidden>撤销设备</button></div>
+            </div>
+            <p id="access-issue" class="info-box" role="status" hidden></p>
+            <div id="access-builder" hidden>
+              <div class="setup-fields">
+                <div><label for="access-write">默认写入空间</label><select id="access-write"></select></div>
+                <div><label for="access-project">项目 ID <span class="hint">可选</span></label><input id="access-project" maxlength="128" spellcheck="false" autocomplete="off" placeholder="留空则暂不绑定项目"></div>
+              </div>
+              <fieldset class="access-scope"><legend>检索范围 <span id="access-read-count" class="hint"></span></legend>
+                <div id="access-reads"></div>
+                <p id="access-scope-note" class="hint"></p>
+              </fieldset>
+              <div class="section-line"><h2>在目标设备接入</h2><a href="https://github.com/YS1109/harness-server-public/releases" target="_blank" rel="noopener noreferrer">下载客户端 ↗</a></div>
+              <p class="hint">在客户端环境设置此身份的 <code>HARNESS_TOKEN</code>，不要使用管理员令牌。已有其他身份或租户时请先指定独立配置。</p>
+              <p id="access-error" class="error-text" role="alert"></p>
+              <div id="access-output">
+                <pre id="access-command" tabindex="0" aria-label="接入命令"></pre>
+                <div class="button-row"><button type="button" class="primary" id="copy-setup">复制接入命令</button><button type="button" id="copy-guide">复制给 AI</button></div>
+                <p id="copy-feedback" class="hint" role="status"></p>
+                <textarea id="copy-manual" rows="5" readonly hidden aria-label="手动复制内容"></textarea>
+                <p id="access-verify" class="hint"></p>
+              </div>
+            </div>
+            <details id="access-grants" class="setup-help">
+              <summary>查看服务端现有授权</summary>
+              <dl id="access-grant-values" class="execution-fields"></dl>
+            </details>
+            <details id="access-token-help" class="setup-help"><summary>如何配置凭据和检查连接？</summary>
+              <p>令牌由部署管理员通过安全渠道提供，勿粘贴到页面、聊天或脚本。已有启动器注入凭据时直接执行接入命令。仅在当前终端临时使用时，可运行下列命令后隐藏输入：</p>
+              <p>Bash / Zsh</p><pre>read -r -s HARNESS_TOKEN &amp;&amp; export HARNESS_TOKEN</pre>
+              <p>PowerShell</p><pre>$env:HARNESS_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Agent token' -AsSecureString)).Password</pre>
+              <p>在实际运行 Agent 的环境执行 <code>harness doctor</code>。缺少凭据时检查启动环境；401 检查令牌，403 核对身份和空间授权。已配置其他身份或租户时，先为该设备指定独立的 <code>HARNESS_CLIENT_CONFIG</code>。桌面应用与机器人不会自动继承另一个终端的变量。</p>
+            </details>
+          </section>
+        </div>
+        <details class="limits"><summary>服务限制</summary><pre id="limits-text"></pre></details>
+      </section>
       <div id="empty-view" class="empty-state" hidden><h2>暂无知识空间</h2><p>新建一个空间，或进入 Agent 管理查看已注册身份。</p></div>
     </main>
   </div>
 
   <dialog id="namespace-dialog" aria-labelledby="namespace-dialog-title"><form id="namespace-form"><div class="dialog-heading"><h2 id="namespace-dialog-title">新建空间</h2><button class="icon-button" type="button" data-close="namespace-dialog" aria-label="关闭">×</button></div><p id="namespace-form-note" class="muted"></p><label for="namespace-name">空间名称</label><input id="namespace-name" type="text" required maxlength="80" autocomplete="off"><label for="namespace-description-input">描述</label><textarea id="namespace-description-input" rows="3" maxlength="400"></textarea><div id="namespace-status-field"><label for="namespace-status-input">状态</label><select id="namespace-status-input"><option value="ACTIVE">使用中</option><option value="ARCHIVED">已归档</option></select><p class="hint">归档可恢复，不删除文档。shared 公共空间不可归档。</p></div><p id="namespace-unsaved" class="unsaved" hidden>有未保存的修改</p><p id="namespace-form-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close="namespace-dialog">取消</button><button id="namespace-save" type="submit" class="primary">创建空间</button></div></form></dialog>
 
-  <dialog id="agent-dialog" class="wide-dialog" aria-labelledby="agent-dialog-title"><form id="agent-form"><div class="dialog-heading"><div><span class="eyebrow">AGENT ACCESS</span><h2 id="agent-dialog-title">编辑 Agent</h2></div><button class="icon-button" type="button" data-close="agent-dialog" aria-label="关闭">×</button></div><p id="agent-identity" class="muted"></p><label for="agent-name">显示名称</label><input id="agent-name" type="text" required maxlength="80" autocomplete="off"><fieldset><legend>空间授权</legend><p class="hint">可授权多个空间；默认读取必须属于读取授权，默认写入必须属于写入授权。</p><div class="table-wrap"><table><caption class="sr-only">Agent 空间授权</caption><thead><tr><th scope="col">空间</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">默认读取</th></tr></thead><tbody id="agent-grants"></tbody></table></div></fieldset><label for="agent-default-write">默认写入空间</label><select id="agent-default-write"></select><p id="agent-unsaved" class="unsaved" hidden>有未保存的修改</p><p id="agent-form-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close="agent-dialog">取消</button><button id="agent-save" type="submit" class="primary">保存权限</button></div></form></dialog>
+  <dialog id="pairing-dialog" aria-labelledby="pairing-title">
+    <div class="dialog-heading"><h2 id="pairing-title">添加设备</h2><button id="pairing-close" type="button" class="icon-button" aria-label="关闭添加设备">×</button></div>
+    <form id="pairing-form" autocomplete="off">
+      <label for="pairing-name">设备名称</label>
+      <input id="pairing-name" required maxlength="80" placeholder="例如：办公室笔记本" autocomplete="off">
+      <fieldset>
+        <legend>空间权限 <span id="pairing-count" class="hint"></span></legend>
+        <p class="hint">勾选写入会同时开启读取。所有勾选的空间都参与默认检索，最多 8 个。</p>
+        <div id="pairing-spaces"></div>
+        <div id="pairing-default-field" hidden><label for="pairing-default-write">默认写入空间</label><select id="pairing-default-write"></select></div>
+        <p id="pairing-scope" class="hint" role="status"></p>
+      </fieldset>
+      <p id="pairing-error" class="error-text" role="alert"></p>
+      <div class="dialog-actions"><button type="button" id="pairing-cancel">取消</button><button class="primary" id="pairing-submit" type="submit">生成接入码</button></div>
+    </form>
+    <p id="pairing-wait" role="status" hidden>正在生成接入码…</p>
+    <section id="pairing-result" hidden>
+      <p id="pairing-expiry"></p>
+      <button id="pairing-copy" type="button" class="primary">复制接入码</button>
+      <p id="pairing-feedback" class="hint" role="status"></p>
+      <textarea id="pairing-code" class="mono" aria-label="手动复制接入码" rows="4" readonly spellcheck="false" autocomplete="off" hidden></textarea>
+      <p>在目标设备的终端运行 <code>harness pair</code>，看到隐藏输入提示后再粘贴。</p>
+      <p id="pairing-loopback" class="hint" hidden>当前是回环地址，只能连接目标设备本机。跨设备接入请从 HTTPS 服务地址添加设备。</p>
+      <p class="info-box">不要把接入码发给 AI 或他人，也不要拼进命令行，以免留在命令历史中。关闭后本页不再显示接入码。</p>
+      <div class="dialog-actions"><button type="button" id="pairing-done">已配对，刷新状态</button></div>
+    </section>
+  </dialog>
+
+  <dialog id="agent-dialog" class="wide-dialog" aria-labelledby="agent-dialog-title"><form id="agent-form">
+    <div class="dialog-heading"><div><span class="eyebrow">AGENT ACCESS</span><h2 id="agent-dialog-title">编辑 Agent</h2></div><button class="icon-button" type="button" data-close="agent-dialog" aria-label="关闭">×</button></div>
+    <p id="agent-identity" class="muted"></p><label for="agent-name">显示名称</label><input id="agent-name" type="text" required maxlength="80" autocomplete="off">
+    <div class="quick-grant">
+      <label for="grant-target">快速设置工作空间</label>
+      <div class="button-row"><select id="grant-target"></select><button id="grant-apply" type="button">填入权限表</button></div>
+      <label for="grant-shared" id="grant-shared-option"><input type="checkbox" id="grant-shared"> 同时添加 shared 读取和默认检索，不新增 shared 写权限</label>
+      <p class="hint" id="grant-note" role="status">为选中空间增加读写及默认读取，设为默认写入。不移除其他授权，保存后生效。</p>
+    </div>
+    <fieldset><legend>空间授权</legend><p class="hint">默认读取最多 8 个。已归档空间可以读取，不能写入。</p><div class="table-wrap"><table><caption class="sr-only">Agent 空间授权</caption><thead><tr><th scope="col">空间</th><th scope="col">读取</th><th scope="col">写入</th><th scope="col">默认读取</th></tr></thead><tbody id="agent-grants"></tbody></table></div></fieldset>
+    <label for="agent-default-write">默认写入空间</label><select id="agent-default-write"></select><p id="agent-unsaved" class="unsaved" hidden>有未保存的修改</p><p id="agent-form-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close="agent-dialog">取消</button><button id="agent-save" type="submit" class="primary">保存权限</button></div>
+  </form></dialog>
 
   <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-title"><div class="dialog-heading"><h2 id="preview-title">文档预览</h2><button class="icon-button" type="button" data-close="preview-dialog" aria-label="关闭预览">×</button></div><p id="preview-path" class="mono muted"></p><p id="preview-sha" class="mono hint"></p><p id="preview-note" class="hint">只读 Markdown 原文</p><p id="preview-state" class="hint" role="status" aria-live="polite"></p><div id="preview-actions" class="button-row"></div><div id="execution-detail" hidden></div><details id="preview-raw"><summary>原始 JSON（只读）</summary><pre id="preview-content" tabindex="0"></pre></details></dialog>
   <dialog id="document-dialog" class="document-dialog" aria-labelledby="document-title">

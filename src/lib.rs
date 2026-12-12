@@ -18,6 +18,8 @@ mod file_lock;
 pub mod metrics;
 pub mod namespace;
 #[cfg(feature = "service")]
+mod pairing;
+#[cfg(feature = "service")]
 pub mod password_cli;
 pub mod registry;
 pub mod result_schema;

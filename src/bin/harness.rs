@@ -1,7 +1,14 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[path = "client/pair/mod.rs"]
+mod pair;
 
 #[derive(Parser, Clone)]
 #[command(
@@ -53,6 +60,11 @@ enum Command {
     },
     /// Persist a stable local identity; no service registration or credential is created.
     Init,
+    /// Pair a new device using hidden terminal input or stdin. Use a fresh --config.
+    Pair {
+        /// Optional access code. Arguments can be visible in shell history and process lists.
+        code: Option<String>,
+    },
     /// Show the local identity without reading the credential or contacting the service.
     Identity,
     /// Discover existing server-created spaces and current permissions.
@@ -225,6 +237,8 @@ struct Config {
     namespace: Option<String>,
     read_namespaces: Option<Vec<String>>,
     token_env: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    device_credential: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     write_protocol: Option<String>,
     #[serde(default)]
@@ -293,6 +307,9 @@ fn config_tenant(
     args: &Args,
     cfg: &mut Config,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if cfg.device_credential {
+        pair::check_selection(args, cfg)?;
+    }
     let tenant = tenant_selection(args, cfg)?;
     if tenant.is_some()
         && let Some(url) = &args.url
@@ -361,12 +378,9 @@ fn confirm_tenant(
     response: &reqwest::Response,
     tenant: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut values = response.headers().get_all("X-Harness-Tenant").iter();
     if let Some(tenant) = tenant
-        && response
-            .headers()
-            .get("X-Harness-Tenant")
-            .and_then(|v| v.to_str().ok())
-            != Some(tenant)
+        && (values.next().and_then(|v| v.to_str().ok()) != Some(tenant) || values.next().is_some())
     {
         return Err("server did not acknowledge X-Harness-Tenant; tenant selection unsupported or mismatched; inspect outcome before retrying if a business write was sent".into());
     }
@@ -577,24 +591,24 @@ fn project(explicit: Option<String>, cfg: &Config) -> Result<String, Box<dyn std
     }
     Ok(candidates[0].1.clone())
 }
-fn init(
-    path: &std::path::Path,
-    args: &Args,
-    verified: Option<&Value>,
-) -> Result<Value, Box<dyn std::error::Error>> {
-    use fs2::FileExt;
-    use std::io::Write;
-    let parent = path
-        .parent()
+fn config_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
+        .unwrap_or(Path::new("."))
+}
+
+fn lock_config(path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    use fs2::FileExt;
+    let parent = config_parent(path);
     if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(parent)?;
     }
     let lockpath = parent.join(format!(
         ".{}.lock",
@@ -603,7 +617,7 @@ fn init(
             .to_string_lossy()
     ));
     for p in [path, lockpath.as_path()] {
-        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| pair::is_link(&m)) {
             return Err("config and lock must not be symlinks".into());
         }
     }
@@ -615,6 +629,56 @@ fn init(
         .open(lockpath)?;
     lock.try_lock_exclusive()
         .map_err(|_| "another client initialization is in progress")?;
+    Ok(lock)
+}
+
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn save_config(
+    path: &Path,
+    cfg: &Config,
+    create_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let parent = config_parent(path);
+    let tmp = parent.join(format!(".client-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = private_file(&tmp)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        file.write_all(&serde_json::to_vec_pretty(cfg)?)?;
+        file.sync_all()?;
+        drop(file);
+        if create_only {
+            std::fs::hard_link(&tmp, path)?;
+        } else {
+            std::fs::rename(&tmp, path)?;
+        }
+        Ok(())
+    })();
+    if create_only || result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn init(
+    path: &Path,
+    args: &Args,
+    verified: Option<&Value>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let parent = config_parent(path);
+    let _lock = lock_config(path)?;
     let mut cfg: Config = if path.exists() {
         serde_json::from_str(&std::fs::read_to_string(path)?)?
     } else {
@@ -750,36 +814,20 @@ fn init(
         let backup = parent.join(format!("client-{}.bak", uuid::Uuid::new_v4()));
         std::fs::copy(path, backup)?;
     }
-    let tmp = parent.join(format!(".client-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result?;
+    save_config(path, &cfg, false)?;
     Ok(
         json!({"agent_id":cfg.agent_id,"tenant":cfg.tenant,"namespace":ns,"read_namespaces":reads,"namespace_selection":selection,"config":path,"write_protocol":cfg.write_protocol,"projects":cfg.projects,"status":if verified.is_some(){"connected"}else{"local_configured"},"access":if verified.is_some(){"verified against existing server catalog; no space created"}else{"unverified identity only; server administrator creates namespaces and binds credentials/grants"}}),
     )
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = Args::parse();
+    let mut args = Args::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && std::env::args_os().any(|arg| arg == "pair") {
+            eprintln!("Invalid pairing arguments; see harness pair --help");
+            std::process::exit(2);
+        }
+        error.exit()
+    });
     let timing = Timings {
         started: std::time::Instant::now(),
         requests: std::cell::Cell::new(0),
@@ -822,6 +870,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let config_path = args.config.clone().or_else(default_config);
+    if let Command::Pair { code } = &args.command {
+        let result = pair::run(
+            config_path
+                .as_deref()
+                .ok_or("provide --config for this device")?,
+            &args,
+            code.as_deref(),
+            &timing,
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
     if matches!(args.command, Command::Init | Command::Bind { .. }) {
         let value = init(
             config_path
@@ -958,10 +1019,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or(cfg.url.clone())
         .unwrap_or_else(|| "http://localhost:8080".to_owned());
     let base = service_origin(&url)?;
+    let token_env =
+        (!cfg.device_credential).then(|| cfg.token_env.as_deref().unwrap_or("HARNESS_TOKEN"));
+    let token = match token_env {
+        Some(name) => std::env::var(name).ok(),
+        None => Some(pair::load(
+            config_path.as_deref().ok_or("missing device config path")?,
+            &cfg,
+        )?),
+    };
     if matches!(args.command, Command::Doctor) {
-        let token_env = cfg.token_env.as_deref().unwrap_or("HARNESS_TOKEN");
         let bindings:Vec<_>=cfg.projects.iter().map(|(id,path)|json!({"project":id,"root":path,"exists":path.is_dir(),"absolute":path.is_absolute()})).collect();
-        let mut result = json!({"version":env!("CARGO_PKG_VERSION"),"config":config_path,"url":url,"url_source":if args.url.is_some(){"argument/environment"}else if cfg.url.is_some(){"config"}else{"default"},"token_env":token_env,"token_present":std::env::var(token_env).is_ok_and(|t|!t.is_empty()),"local_identity":{"agent_id":agent_id,"namespace":namespace,"read_namespaces":read_namespaces},"bindings":bindings,"project_match":project(None,&cfg).ok(),"project_match_error":project(None,&cfg).err().map(|e|e.to_string()),"write_protocol":args.write_protocol.as_deref().or(cfg.write_protocol.as_deref()).unwrap_or("v1"),"read_only":true});
+        let mut result = json!({"version":env!("CARGO_PKG_VERSION"),"config":config_path,"url":url,"url_source":if args.url.is_some(){"argument/environment"}else if cfg.url.is_some(){"config"}else{"default"},"token_env":token_env,"token_present":token.as_ref().is_some_and(|t|!t.is_empty()),"local_identity":{"agent_id":agent_id,"namespace":namespace,"read_namespaces":read_namespaces},"bindings":bindings,"project_match":project(None,&cfg).ok(),"project_match_error":project(None,&cfg).err().map(|e|e.to_string()),"write_protocol":args.write_protocol.as_deref().or(cfg.write_protocol.as_deref()).unwrap_or("v1"),"read_only":true});
+        if cfg.device_credential {
+            result["credential_source"] = json!("device");
+        }
         result["tenant"] = json!(tenant);
         result["tenant_source"] = json!(if args.tenant.is_some() {
             "argument/environment"
@@ -972,10 +1044,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         result["local_identity"]["tenant"] = json!(tenant);
         result["build"] = harness_server::build_info::metadata();
-        if let Ok(token) = std::env::var(token_env) {
+        if let Some(token) = token {
             let mut request = http_client(&base, tenant.as_deref(), Duration::from_secs(10))?
                 .get(base.join("v1/namespaces")?)
-                .bearer_auth(token);
+                .bearer_auth(&token);
             if let Some(id) = &agent_id {
                 request = request.header("X-Harness-Agent-Id", id);
             }
@@ -989,6 +1061,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     let info: Value = r.json().await?;
+                    if cfg.device_credential {
+                        pair::check_output(&info, &token)?;
+                        if info["agent_id"].as_str() != agent_id.as_deref()
+                            || info["registry_version"] != 1
+                        {
+                            return Err("server did not confirm the paired device identity".into());
+                        }
+                    }
                     let effective = namespace.as_ref().map(|n| json!(n)).unwrap_or_else(|| {
                         if info["default_write_namespace"].is_null() {
                             info["default_read_namespaces"][0].clone()
@@ -1035,18 +1115,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             result["connection"] = json!("missing_credential");
         }
-        result["hint"] = json!(
-            "本机显式空间优先于服务默认值；connect重新核验并启用服务支持的快速写入。凭据值不输出。"
-        );
+        result["hint"] = if cfg.device_credential && result["http_status"] == 401 {
+            json!(
+                "设备凭据已失效。请在后台核对设备是否已撤销或服务是否从备份恢复；重新配对请使用独立的新配置。"
+            )
+        } else {
+            json!(
+                "本机显式空间优先于服务默认值；connect重新核验并启用服务支持的快速写入。凭据值不输出。"
+            )
+        };
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
-    let token = std::env::var(cfg.token_env.as_deref().unwrap_or("HARNESS_TOKEN")).map_err(
-        |_| "set the token environment variable; no credentials are stored in client config",
-    )?;
+    let token = token
+        .ok_or("set the token environment variable; no credentials are stored in client config")?;
     let connecting = matches!(args.command, Command::Connect | Command::Setup { .. });
     let (method, path, value, query) = match args.command.clone() {
         Command::Init
+        | Command::Pair { .. }
         | Command::Bind { .. }
         | Command::Doctor
         | Command::Identity
@@ -1226,6 +1312,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         confirm_tenant(&response, tenant.as_deref())?;
         let info: Value = response.json().await?;
+        if cfg.device_credential {
+            pair::check_output(&info, &token)?;
+        }
         if info["registry_version"] != 1 || info["namespaces"].as_array().is_none() {
             return Err("server does not support first-use namespace discovery; provide an explicit --namespace (shared for a legacy single-space server); business request not sent".into());
         }
@@ -1308,7 +1397,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         if fast_write { "v2/scoped" } else { "v1" }
     ))?;
-    let mut request = client.request(method.parse()?, target).bearer_auth(token);
+    let mut request = client.request(method.parse()?, target).bearer_auth(&token);
     // Reject old servers that silently ignore scope headers. Every scoped success must echo identity.
     if let Some(ns) = &namespace {
         request = request.header("X-Harness-Namespace", ns);
@@ -1365,6 +1454,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let body = response.text().await?;
     if !status.is_success() {
+        if cfg.device_credential
+            && (body.contains(token.strip_prefix("hd1_").unwrap_or(&token))
+                || serde_json::from_str::<Value>(&body)
+                    .is_ok_and(|value| pair::check_output(&value, &token).is_err()))
+        {
+            return Err(format!(
+                "HTTP {status}: response containing device credentials suppressed"
+            )
+            .into());
+        }
         if path == "finish"
             && status == reqwest::StatusCode::BAD_REQUEST
             && let Some(hint) = finish_budget_hint(&body, &value["result"])
@@ -1379,6 +1478,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("HTTP {status}: {body}").into());
     }
     let mut output: Value = serde_json::from_str(&body)?;
+    if cfg.device_credential {
+        pair::check_output(&output, &token)?;
+    }
     if let Some(tenant) = &tenant {
         // The successful response's selector header was checked before adding provenance.
         if let Some(object) = output.as_object_mut() {

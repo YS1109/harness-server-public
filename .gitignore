@@ -6,6 +6,8 @@
 *.tar.gz
 .env
 *.local.json
+*.device
+.devices.json
 *.log
 .DS_Store
 dist/

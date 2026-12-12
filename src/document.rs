@@ -11,7 +11,7 @@ pub(crate) const TOPIC_BODY_LIMIT: usize = 6000;
 static SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,127}$").unwrap());
 static MONTH_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}\.md$").unwrap());
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\bsk-[a-z0-9_-]{20,}|\bAKIA[A-Z0-9]{16}\b|\bgh[pousr]_[a-z0-9]{20,}|\bxox[baprs]-[a-z0-9-]{20,}|\beyJ[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|authorization\s*:\s*bearer\s+[a-z0-9._~+/-]{12,})").unwrap()
+    Regex::new(r"(?i)(\bhp1\.[a-f0-9]{64}\.|\bhd1_[a-f0-9]{64}|\bsk-[a-z0-9_-]{20,}|\bAKIA[A-Z0-9]{16}\b|\bgh[pousr]_[a-z0-9]{20,}|\bxox[baprs]-[a-z0-9-]{20,}|\beyJ[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|authorization\s*:\s*bearer\s+[a-z0-9._~+/-]{12,})").unwrap()
 });
 
 pub fn slug(s: &str) -> Result<()> {
