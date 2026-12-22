@@ -262,6 +262,26 @@ async fn preview_is_disposable_and_save_replays_without_rewriting_or_duplicate_a
     assert_eq!(stats["metrics"]["observed_calls"], 3);
     assert_eq!(stats["metrics"]["retries"], 1);
     assert_eq!(stats["metrics"]["commit_observed_calls"], 1);
+    let (_, log) = call(
+        &app,
+        true,
+        "GET",
+        "/admin/api/calls?purpose=maintenance",
+        Value::Null,
+        &[],
+    )
+    .await;
+    assert_eq!(log["items"].as_array().unwrap().len(), 3);
+    assert!(
+        log["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["command"] == "admin-document-put"
+                && e["protocol"] == "admin"
+                && e["agent_id"].is_null())
+    );
+    assert!(!log.to_string().contains("Updated knowledge"));
 }
 
 #[tokio::test]

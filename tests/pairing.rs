@@ -195,6 +195,13 @@ async fn one_redemption_live_grants_restart_revocation_and_no_secret_receipts() 
         assert_eq!(body["idempotent"], replay);
         assert_eq!(body["identity"]["namespace"], "work");
     }
+    let log = get(&app, "/admin/api/calls?outcome=retry", ADMIN).await;
+    assert_eq!(log["items"].as_array().unwrap().len(), 1);
+    assert_eq!(log["items"][0]["agent_id"], id);
+    assert_eq!(log["items"][0]["protocol"], "scoped-v2");
+    assert_eq!(log["items"][0]["command"], "start");
+    assert!(!log.to_string().contains(token));
+    assert!(!log.to_string().contains(code["code"].as_str().unwrap()));
     let overview = get(&app, OVERVIEW, ADMIN).await;
     let active = device(&overview);
     assert!(

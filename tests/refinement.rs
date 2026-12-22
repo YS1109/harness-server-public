@@ -220,6 +220,34 @@ async fn phases_groups_replays_and_scoped_protocol_have_honest_denominators() {
     assert_eq!(stats["metrics"]["observed_calls"], 3);
     assert_eq!(stats["metrics"]["grouped_calls"], 3);
     assert_eq!(stats["metrics"]["execution_groups"], 1);
+    let path = format!(
+        "/admin/api/calls?execution_group_id={}",
+        group.as_str().unwrap()
+    );
+    let (_, log) = call(&app, true, "GET", &path, Value::Null, None).await;
+    let items = log["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(
+        items
+            .iter()
+            .all(|e| e["execution_group_id"] == group && e["agent_id"].is_null())
+    );
+    assert_eq!(items[0]["command"], "finish");
+    assert_eq!(items[1]["retry"], true);
+    assert_eq!(items[2]["retry"], false);
+    assert_eq!(
+        call(
+            &app,
+            true,
+            "GET",
+            "/admin/api/calls?execution_group_id=other",
+            Value::Null,
+            None
+        )
+        .await
+        .1["items"],
+        json!([])
+    );
     assert_eq!(stats["metrics"]["protocols"]["scoped-v2"], 3);
     let starts = &stats["command_metrics"]["start"];
     assert_eq!(starts["observed_calls"], 2);

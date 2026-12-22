@@ -1,6 +1,6 @@
 # v0.4–v0.7 运行与性能指南
 
-本版源码版本为0.7.0；发布、安装和部署是独立步骤。先验证服务和客户端版本，再启用新能力。
+本版源码版本为0.7.1；发布、安装和部署是独立步骤。先验证服务和客户端版本，再启用新能力。
 
 ## 日常调用预算
 
@@ -67,15 +67,33 @@ v0.4.1的doctor、鉴权health和管理runtime含`build`：commit、dirty、buil
 
 交接和执行任务分别保留筛选条件与页码；非凭据筛选保存在当前浏览器sessionStorage，刷新可恢复，退出清除。凭据始终仅存页面内存。断连保留上次快照并标记其真实空间、窗口和采样时间，过期响应和退出后的响应不覆盖当前页面。
 
-管理API包括`GET /admin/api/runtime?days=30[&namespace=...]`、`/storage[?fresh=true]`、`/routing-evaluation[?namespace=...]`、`/executions?namespace=...`、`/execution?namespace=...&task_id=...`，路径均以`/admin/api`开头。只接受独立管理员凭据，查询不产生记忆事务或业务指标，不后台轮询。
+管理API包括`GET /admin/api/runtime?days=30[&namespace=...]`、`/calls`、`/storage[?fresh=true]`、`/routing-evaluation[?namespace=...]`、`/executions?namespace=...`、`/execution?namespace=...&task_id=...`，路径均以`/admin/api`开头。只接受独立管理员凭据，查询不产生记忆事务或业务指标，不后台轮询。
 
 路由评测为显式操作，不进入日常任务；最近一次结果随概览返回，没有评测显示暂无评测，损坏结果显示不可读取。使用及分母见[路由评测指南](ROUTING-EVALUATION.md)。
+
+## 调用日志
+
+登录管理工作台后选择 **调用日志**，按浏览器本地时间倒序查看。也可以从 **运行概览** 的调用、失败或幂等重放卡片进入，沿用卡片的时间范围、空间和用途。比如排查一次收尾失败：先点 **查看失败**，筛选命令 `finish`，展开一行查看错误码、校验类别和各阶段耗时；若带执行组，点 **查看同组** 可在同一时间范围内找到关联的 `start` 和重放。执行组由调用方关联，不等于完整对话。刷新获取最新记录，不自动轮询。
+
+只读接口 `GET /admin/api/calls` 使用当前租户的管理会话或独立管理员 Bearer，不接受 Agent 凭据。可选参数：
+
+| 参数 | 语义 |
+| --- | --- |
+| `days` | `1`（默认，滚动 24 小时）、`7`、`30` 或 `90` |
+| `namespace`、`agent_id`、`project`、`command`、`execution_group_id` | 按 ID 或命令精确匹配，可组合；不筛选则省略 |
+| `purpose` | `task`、`maintenance`、`diagnostic` 或 `unlabelled`（含未标记历史） |
+| `outcome` | `success`（含幂等重放）、`failure` 或 `retry`（仅成功的幂等重放） |
+| `limit`、`cursor` | 默认 25 条，最多 50 条；保持筛选条件不变，下一页传回 `next_cursor`，为空表示结束。游标保留首次采样时间，一小时后请刷新。 |
+
+返回 `items`、`next_cursor`、`sample_at`、`window_start`、`window_days` 和 `coverage`。查询只读现有按日统计文件，找到下一页后不再扫描更早日期，不计算全量总数。损坏事件与不可读文件的提示仅覆盖本页扫描的日文件，丢弃数是当前进程累计值。旧记录、无身份的兼容凭据可能没有 Agent ID；后台文档保存由 `protocol=admin` 区分。缺少项目、阶段耗时等数据时不推测或补零。
+
+这是业务调用明细，不是全量 HTTP 访问日志或安全审计。登录、配对、健康检查、统计查询、鉴权或 JSON 解析失败等不在其中。查看明细不产生新的调用事件，也不写入知识库。每日容量和保留策略与下方统计共用。
 
 ## 统计与维护
 
 `harness stats --days 30 [--project demo]`仅返回当前空间；管理员可看全局。统计以UTC日文件保存于服务数据目录`.runtime/metrics/`，与Markdown和幂等事务独立，不进入备份、导入、路由或发布包。重启保留成功采集的事件；旧进程统计不补算。
 
-仅记录事件ID、服务版本、协议、可选执行组ID、时间、空间/项目ID、固定命令、handler与分阶段耗时、成功/失败代码、幂等重放和已知返回字符数。不记录原始查询、正文、token、绝对项目路径或完整错误。daily、health、stats、路由评测、发现和管理读取不采集；鉴权/JSON解析失败不在handler指标内。追加使用非等待文件锁，采集失败不改变业务结果，报表披露损坏/不可读文件及本进程丢弃事件。损坏/不可读/丢弃计数为全局采集健康，无法分配到单个空间。单日最多约2MiB，超限停止采集并披露，不阻塞保存。
+仅记录事件ID、服务版本、协议、认证后的可选Agent ID、可选执行组ID、时间、空间/项目ID、固定命令、handler与分阶段耗时、成功/失败代码、幂等重放和已知返回字符数。不记录原始查询、正文、token、绝对项目路径或完整错误。daily、health、stats、路由评测、发现和管理读取不采集；鉴权/JSON解析失败不在handler指标内。追加使用非等待文件锁，采集失败不改变业务结果，报表披露损坏/不可读文件及本进程丢弃事件。损坏/不可读/丢弃计数为全局采集健康，无法分配到单个空间。单日最多约2MiB，超限停止采集并披露，不阻塞保存。
 
 v0.4.1新增`validation_reasons`：field_format、body_budget、other_validation、unclassified（含历史/未知），按结构分类，不保留字段名、错误全文或猜测身份冲突。`route_results`仅计route/start：auto表示实际选择专题（含显式指定），candidates表示只返回候选，none表示两者皆无，unknown表示历史未知或请求失败；不表示检索正确率。成功get以完整content的Unicode字符数记录，失败为null，成功空正文为0；历史get仍未知。CLI与管理页面共用聚合口径，无需新增日常采集调用。
 

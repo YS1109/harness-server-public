@@ -492,7 +492,9 @@ async fn execute(
             operation_ms=Some((operation_started.elapsed().as_secs_f64()*1000.0-commit_ms.unwrap_or(0.0)).max(0.0));
             result
         })();
-        if !result.as_ref().is_ok_and(|v| v["mode"] == "SKIP") {
+        let document_project = value["path"].as_str().and_then(crate::metrics::document_project);
+        if value["project"] != "daily" && document_project != Some("daily")
+            && !result.as_ref().is_ok_and(|v| v["mode"] == "SKIP") {
             let response = result.as_ref().ok();
             let count = |field: &str| response.and_then(|v| v[field].as_u64().or_else(|| v["memories"][field].as_u64()));
             let returned_characters = if command == "get" {
@@ -512,13 +514,26 @@ async fn execute(
                     }),
                 )
             });
+            let project = response
+                .and_then(|v| v["project"].as_str()
+                    .or_else(|| v["memories"]["project"].as_str())
+                    .or_else(|| v["task"]["project"].as_str())
+                    .or(document_project))
+                .or_else(|| value["project"].as_str());
+            let group = match command {
+                "start" => response.and_then(|v| v["execution_group_id"].as_str()),
+                "finish" => value["execution_group_id"].as_str(),
+                _ => None,
+            };
             app.metrics.record(&crate::metrics::Event {
+                agent_id: access.agent_id.clone(),
                 purpose: access.purpose,
-                protocol:Some(access.protocol.clone()), execution_group_id:response.and_then(|v|v["execution_group_id"].as_str()).or_else(||value["execution_group_id"].as_str()).filter(|id|crate::document::slug(id).is_ok()).map(str::to_owned),
+                protocol:Some(access.protocol.clone()),
+                execution_group_id:group.and_then(crate::metrics::safe_id),
                 lock_wait_ms, operation_ms, commit_ms,
                 event_id:Some(uuid::Uuid::new_v4().to_string()), service_version:Some(env!("CARGO_PKG_VERSION").into()),
                 timestamp:chrono::Utc::now(), namespace:access.namespace.clone(), command:command.into(),
-                project:response.and_then(|v|v["project"].as_str()).or_else(||value["project"].as_str()).filter(|p|crate::document::slug(p).is_ok()).map(str::to_owned),
+                project:project.and_then(crate::metrics::safe_id),
                 handler_ms:start.elapsed().as_secs_f64()*1000.0, success:result.is_ok(),
                 retry:response.is_some_and(|v|v["idempotent"]==true),
                 error_code:result.as_ref().err().map(|e|e.code().to_owned()),

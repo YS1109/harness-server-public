@@ -47,6 +47,7 @@
     <aside class="sidebar" aria-label="工作台导航">
       <nav class="workspace-nav" aria-label="工作台视图">
         <button id="nav-runtime" class="global-nav" type="button">运行概览</button>
+        <button id="nav-calls" class="global-nav" type="button">调用日志</button>
         <button id="global-agents" class="global-nav" type="button">Agent 接入</button>
         <button id="nav-documents" class="global-nav" type="button">知识文档</button>
         <button id="nav-diagnosis" class="global-nav" type="button">检索诊断</button>
@@ -81,6 +82,65 @@
         <div id="runtime-content" aria-busy="false"></div>
         <section class="runtime-section" aria-labelledby="storage-title"><div class="section-heading storage-heading"><div><h2 id="storage-title">磁盘容量（全局）</h2><p class="muted">按需扫描，服务缓存 30 秒；不随空间或统计窗口变化。</p></div><button id="read-storage" type="button">读取磁盘容量</button></div><p id="storage-state" class="hint" role="status" aria-live="polite"></p><div id="storage-content" aria-busy="false"></div></section>
         <section class="runtime-section" aria-labelledby="routing-title"><h2 id="routing-title">最近路由评测</h2><p id="routing-state" class="hint" role="status" aria-live="polite"></p><div id="routing-content" aria-busy="false"></div></section>
+      </section>
+      <section id="calls-view" aria-labelledby="calls-title" hidden>
+        <div class="page-heading"><div><span class="eyebrow">CALLS</span><h1 id="calls-title">调用日志</h1>
+          <p class="muted">业务调用按本地时间显示，最新在前。</p>
+        </div></div>
+        <form id="calls-filters" class="filters" autocomplete="off" autocapitalize="none">
+          <div><label for="calls-days">时间范围</label><select id="calls-days"><option value="1">最近 24 小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option></select></div>
+          <div><label for="calls-outcome">状态</label><select id="calls-outcome"><option value="">全部状态</option><option value="failure">失败</option><option value="success">成功（含重放）</option><option value="retry">幂等重放</option></select></div>
+          <div class="call-command-filter"><label for="calls-command">命令</label>
+            <select id="calls-command">
+              <option value="">全部命令</option>
+              <optgroup label="记忆与交接">
+                <option value="route">route · 检索记忆</option>
+                <option value="start">start · 开始或续接</option>
+                <option value="finish">finish · 收尾或保存</option>
+                <option value="abort">abort · 中止跟踪</option>
+                <option value="get">get · 读取文档</option>
+                <option value="list">list · 列出文档</option>
+                <option value="put">put · 写入文档</option>
+                <option value="admin-document-put">admin-document-put · 后台保存</option>
+              </optgroup>
+              <optgroup label="执行任务">
+                <option value="execution-create">execution-create · 创建</option>
+                <option value="execution-list">execution-list · 列表</option>
+                <option value="execution-get">execution-get · 详情</option>
+                <option value="execution-checkpoint">execution-checkpoint · 检查点</option>
+                <option value="execution-cancel">execution-cancel · 取消</option>
+                <option value="execution-delivery">execution-delivery · 回传</option>
+                <option value="attempt-begin">attempt-begin · 开始尝试</option>
+                <option value="attempt-list">attempt-list · 尝试列表</option>
+                <option value="attempt-get">attempt-get · 尝试详情</option>
+                <option value="context-get">context-get · 获取上下文</option>
+                <option value="context-put">context-put · 保存上下文</option>
+              </optgroup>
+            </select>
+          </div>
+          <div class="button-row">
+            <button id="calls-more" type="button" aria-expanded="false" aria-controls="calls-extra">更多筛选</button>
+            <button type="submit" class="primary">查询</button>
+            <button id="calls-reset" type="button" class="text-link">重置</button>
+          </div>
+          <div id="calls-extra" hidden>
+            <div><label for="calls-namespace">空间</label><select id="calls-namespace"><option value="">全部空间</option></select></div>
+            <div><label for="calls-agent">Agent ID</label><input id="calls-agent" list="calls-agents" maxlength="128" placeholder="全部 Agent" spellcheck="false"><datalist id="calls-agents"></datalist></div>
+            <div><label for="calls-project">项目 ID</label><input id="calls-project" maxlength="128" placeholder="全部项目" spellcheck="false"></div>
+            <div><label for="calls-purpose">用途</label><select id="calls-purpose"><option value="">全部用途</option><option value="task">日常任务</option><option value="maintenance">维护</option><option value="diagnostic">诊断</option><option value="unlabelled">未标注（含历史）</option></select></div>
+            <div><label for="calls-group">执行组 ID</label><input id="calls-group" maxlength="128" placeholder="全部执行组" spellcheck="false"></div>
+          </div>
+        </form>
+        <div class="calls-feedback">
+          <p id="calls-state" class="hint" role="status" aria-live="polite"></p>
+          <button id="calls-retry" type="button" hidden>重试</button>
+        </div>
+        <div id="calls-list" aria-busy="false"></div>
+        <div class="pagination">
+          <span id="calls-page"></span>
+          <div class="button-row"><button id="calls-previous" type="button" disabled>上一页</button><button id="calls-next" type="button" disabled>下一页</button></div>
+        </div>
+        <p class="hint calls-scope">仅采集进入业务处理的调用，不含鉴权或解析失败、健康检查、统计查询、daily、登录和配对等请求。</p>
       </section>
       <section id="knowledge-view" aria-labelledby="knowledge-title" hidden>
         <div class="page-heading"><div><span class="eyebrow">KNOWLEDGE</span><h1 id="knowledge-title">知识文档</h1><p class="muted">按内容查找记忆与模板。每份文档显示来源空间，修改始终保存到原空间。</p></div></div>

@@ -570,6 +570,126 @@ async fn tenant_fields_inside_stored_documents_are_data_and_do_not_select_anothe
 }
 
 #[tokio::test]
+async fn call_log_is_tenant_local_admin_only_and_does_not_log_itself() {
+    let (_dir, root, app) = setup();
+    let route = |project: &str| json!({"project":project,"scenario":"do not log this question","content":true});
+    for (project, status) in [("daily", 200), ("demo", 200)] {
+        assert_eq!(
+            call(
+                &app,
+                Some("alpha"),
+                Some(ALPHA),
+                "POST",
+                "/v1/route",
+                route(project),
+                None
+            )
+            .await
+            .status,
+            status
+        );
+    }
+    let mut bad = route("demo");
+    bad["candidate_offset"] = json!(-1);
+    assert_eq!(
+        call(
+            &app,
+            Some("alpha"),
+            Some(ALPHA),
+            "POST",
+            "/v1/route",
+            bad,
+            None
+        )
+        .await
+        .status,
+        400
+    );
+    let path = "/admin/api/calls";
+    for token in [None, Some(ALPHA), Some(ADMIN_BETA)] {
+        assert_eq!(
+            call(&app, Some("alpha"), token, "GET", path, Value::Null, None)
+                .await
+                .status,
+            401
+        );
+    }
+    let beta = call(
+        &app,
+        Some("beta"),
+        Some(ADMIN_BETA),
+        "GET",
+        path,
+        Value::Null,
+        None,
+    )
+    .await;
+    assert_eq!(beta.status, 200);
+    assert_eq!(beta.body["items"], json!([]));
+    let head = root.join("tenants/alpha/HEAD");
+    let before = fs::read(&head).unwrap();
+    let query = |url: &'static str| {
+        call(
+            &app,
+            Some("alpha"),
+            Some(ADMIN_ALPHA),
+            "GET",
+            url,
+            Value::Null,
+            None,
+        )
+    };
+    let filtered = query("/admin/api/calls?namespace=workspace&agent_id=alice&project=demo&purpose=unlabelled&outcome=failure&command=route").await;
+    assert_eq!(filtered.status, 200);
+    assert_eq!(filtered.headers["cache-control"], "no-store");
+    assert_eq!(filtered.headers["x-harness-tenant"], "alpha");
+    let rows = filtered.body["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["error_code"], "validation");
+    assert_eq!(rows[0]["agent_id"], "alice");
+    assert!(rows[0]["handler_ms"].is_number());
+    for url in [
+        "/admin/api/calls?namespace=shared",
+        "/admin/api/calls?agent_id=other",
+        "/admin/api/calls?project=other",
+        "/admin/api/calls?command=start",
+        "/admin/api/calls?purpose=task",
+    ] {
+        assert_eq!(query(url).await.body["items"], json!([]));
+    }
+    for url in [
+        "/admin/api/calls?limit=0",
+        "/admin/api/calls?limit=51",
+        "/admin/api/calls?days=100",
+        "/admin/api/calls?cursor=invalid",
+        "/admin/api/calls?project=../x",
+        "/admin/api/calls?purpose=any",
+        "/admin/api/calls?outcome=any",
+        "/admin/api/calls?raw=true",
+    ] {
+        assert_eq!(query(url).await.status, 400, "{url}");
+    }
+    let calls = query(path).await.body;
+    assert_eq!(calls["items"].as_array().unwrap().len(), 2);
+    assert_eq!(calls["window_days"], 1);
+    assert_eq!(
+        query("/admin/api/runtime").await.body["metrics"]["observed_calls"],
+        2
+    );
+    assert_eq!(fs::read(head).unwrap(), before);
+    for secret in [
+        ALPHA,
+        ADMIN_ALPHA,
+        "do not log this question",
+        "alpha workspace project",
+        "daily",
+        "memory/project/",
+    ] {
+        assert!(!calls.to_string().contains(secret));
+    }
+}
+
+#[tokio::test]
 async fn stats_evaluations_and_control_documents_do_not_cross_tenants() {
     let (_dir, _root, app) = setup();
     for _ in 0..2 {

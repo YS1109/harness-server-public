@@ -23,6 +23,7 @@ pub(crate) fn router(app: App) -> Router {
     let private = Router::new()
         .route("/admin/api/overview", get(overview))
         .route("/admin/api/runtime", get(runtime))
+        .route("/admin/api/calls", get(calls))
         .route("/admin/api/storage", get(storage))
         .route("/admin/api/routing-evaluation", get(routing_evaluation))
         .route("/admin/api/executions", get(executions))
@@ -454,17 +455,12 @@ async fn update_document(
             commit_ms = store.last_commit_ms;
             result
         })();
-        let project = result
-            .as_ref()
-            .ok()
-            .and_then(|v| v["content"].as_str())
-            .and_then(|c| crate::document::parse(c).ok())
-            .and_then(|(m, _)| {
-                m.get("project_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
+        let project = crate::metrics::document_project(&change.path);
+        if project == Some("daily") {
+            return result.map(Json);
+        }
         app.metrics.record(&crate::metrics::Event {
+            agent_id: None,
             purpose: Some(crate::metrics::Purpose::Maintenance),
             event_id: Some(uuid::Uuid::new_v4().to_string()),
             service_version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -480,7 +476,9 @@ async fn update_document(
                 "unknown".into()
             },
             command: "admin-document-put".into(),
-            project,
+            project: project
+                .filter(|_| result.is_ok())
+                .and_then(crate::metrics::safe_id),
             handler_ms: started.elapsed().as_secs_f64() * 1000.0,
             success: result.is_ok(),
             retry: result.as_ref().is_ok_and(|v| v["idempotent"] == true),
@@ -574,6 +572,16 @@ async fn check_template(
     })
     .await
     .map_err(|_| invalid("模板检查失败"))?
+}
+
+async fn calls(
+    State(app): State<App>,
+    Query(query): Query<crate::metrics::CallQuery>,
+) -> Result<Json<Value>> {
+    // The authenticated tenant selects its own ledger. Never lock the document store.
+    tokio::task::spawn_blocking(move || app.metrics.calls(query, chrono::Utc::now()).map(Json))
+        .await
+        .map_err(|_| invalid("调用日志读取失败"))?
 }
 
 #[derive(Deserialize)]

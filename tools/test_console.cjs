@@ -733,6 +733,213 @@ test('console: readable execution checkpoints, bounded attempts and collapsed re
   await ui.fire('logout');
 });
 
+const callEvent = {
+  timestamp: '2026-10-15T00:59:42.300Z', command: 'start', namespace: 'device', project: 'demo',
+  agent_id: activeDevice.id, success: true, retry: false, handler_ms: 15.25, lock_wait_ms: 0,
+  operation_ms: 12, commit_ms: 2.5, returned_characters: 108, handoff_characters: 0,
+  execution_group_id: 'group-one', event_id: 'event-one', protocol: 'v1', service_version: '0.7.0',
+  purpose: 'task', route_result: 'candidates',
+};
+function callResults(items = [callEvent], next_cursor = null) {
+  return {
+    items, next_cursor, window_days: 1, sample_at: runtime.sample_at, window_start: '2026-10-14T01:00:00Z',
+    coverage: { malformed_events: 0, unreadable_files: 0, dropped_events_this_process: 0 },
+  };
+}
+function callRequest(ui, filters = {}) {
+  const request = last(ui, '/admin/api/calls?');
+  const params = new URLSearchParams(request.path.split('?')[1]);
+  assert.deepEqual(Object.fromEntries(params), { days: '1', limit: '25', ...filters });
+  assert.equal(request.options.method, 'GET');
+  assert.equal(request.options.credentials, 'same-origin');
+  assert.equal(request.options.headers['X-Harness-Admin-Request'], '1');
+  return request;
+}
+
+test('calls: on-demand tenant metadata, local time, replay, historic and admin identities, group shortcut', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-a']]));
+  await login(ui, { token: true, catalog: { ...overview, agents: [activeDevice] } });
+  await ui.fire('global-agents'); await ui.fire('nav-diagnosis');
+  assert(!ui.calls.some((request) => request.path.includes('/calls')));
+  const before = ui.calls.length;
+  const opening = ui.fire('nav-calls'); await tick();
+  const request = callRequest(ui);
+  assert.equal(request.options.headers['X-Harness-Tenant'], 'team-a');
+  assert.equal(request.options.headers.Authorization, undefined);
+  assert.equal(ui.$('nav-calls').attrs['aria-current'], 'page');
+  assert(!ui.$('calls-view').hidden && ui.$('runtime-view').hidden && ui.$('diagnosis-view').hidden);
+  assert(ui.$('calls-extra').hidden);
+  assert(ui.$('calls-agents').options.some((option) => option.value === activeDevice.id));
+  const legacy = { command: 'put', timestamp: '2026-10-15T00:58:10Z', namespace: 'device', success: false, error_code: 'validation', validation_reason: 'body_budget' };
+  const admin = { ...legacy, command: 'admin-document-put', timestamp: '2026-10-15T00:56:00Z', protocol: 'admin', agent_id: null, success: true, retry: true, error_code: null, validation_reason: null };
+  const results = callResults([{ ...callEvent, content: 'private-body', scenario: 'private-input' }, legacy, admin]);
+  results.coverage = { malformed_events: 2, unreadable_files: 1, dropped_events_this_process: 3 };
+  request.reply(results); await opening;
+  const list = ui.$('calls-list');
+  const rows = list.querySelectorAll('details');
+  assert.equal(rows.length, 3);
+  const [first, second, third] = rows.map((row) => row.querySelector('summary').textContent);
+  assert(first.includes(new Date(callEvent.timestamp).toLocaleString('zh-CN', { hour12: false })));
+  assert.match(first, /start工作电脑demo设备成功15.25 ms/);
+  assert.match(second, /put未知.*失败未观测/);
+  assert.match(third, /admin-document-put管理后台.*幂等重放/);
+  assert.match(rows[0].textContent, /锁等待0 ms操作12 ms提交2.5 ms返回字符108交接字符0.*仅候选摘要.*日常任务.*v1.*0.7.0.*event-one.*group-one/);
+  assert.match(rows[1].textContent, /validation.*正文预算.*未观测.*未标注/);
+  assert.match(ui.$('calls-state').textContent, /损坏事件 2.*不可读文件 1.*本进程丢弃事件 3/);
+  assert.doesNotMatch(list.textContent, /private-body|private-input/);
+  assert.equal(list.querySelectorAll('button').length, 1);
+  rows[0].open = true; await rows[0].dispatch('toggle');
+  assert.equal(ui.calls.length, before + 1);
+  await rows[0].querySelector('button').click();
+  callRequest(ui, { execution_group_id: 'group-one' }).reply(callResults()); await tick();
+  assert(!ui.$('calls-extra').hidden);
+  assert.equal(ui.$('calls-group').value, 'group-one');
+  assert(![...ui.session.values(), ...ui.preferences.values()].join('').includes('group-one'));
+});
+
+test('calls: overview links use the visible snapshot even after a failed scope change', async () => {
+  const ui = setup(); await login(ui);
+  const filters = { days: '7', namespace: 'device', purpose: 'maintenance' };
+  ui.$('runtime-days').value = filters.days;
+  ui.$('runtime-namespace').value = filters.namespace;
+  ui.$('runtime-purpose').value = filters.purpose;
+  await ui.fire('runtime-filters', 'submit');
+  last(ui, '/runtime?').reply({ ...runtime, window_days: 7 }); await tick();
+  ui.$('runtime-days').value = '90'; await ui.fire('runtime-filters', 'submit');
+  last(ui, '/runtime?').reply({}, 503); await tick();
+  assert(!ui.calls.some((request) => request.path.includes('/calls')));
+  for (const [label, outcome] of [['查看失败', 'failure'], ['查看调用', ''], ['查看重放', 'retry']]) {
+    const link = ui.$('runtime-content').querySelectorAll('button').find((node) => node.textContent === label);
+    const opening = link.click(); await tick();
+    callRequest(ui, outcome ? { ...filters, outcome } : filters).reply(callResults());
+    await opening;
+    assert.equal(ui.$('calls-outcome').value, outcome);
+    assert(!ui.$('calls-extra').hidden);
+    assert.equal(ui.$('calls-namespace').value, filters.namespace);
+    await ui.$('calls-list').querySelector('button').click();
+    callRequest(ui, { days: '7', execution_group_id: 'group-one' }).reply(callResults()); await tick();
+    ui.$('runtime-days').value = '7';
+    const returning = ui.fire('nav-runtime'); await tick();
+    last(ui, '/runtime?').reply({ ...runtime, window_days: 7 }); await returning;
+  }
+});
+
+test('calls: exact filters, opaque cursor history, empty and failed retries, manual refresh and reset', async () => {
+  const ui = setup(); await login(ui);
+  const opening = ui.fire('nav-calls'); await tick();
+  callRequest(ui).reply(callResults([])); await opening;
+  assert.match(ui.$('calls-state').textContent, /暂无调用/);
+  assert(!ui.$('calls-retry').hidden && ui.$('calls-next').disabled && ui.$('calls-previous').disabled);
+  await ui.fire('calls-retry');
+  callRequest(ui).reply(callResults()); await tick();
+  const filters = { days: '90', namespace: 'shared', purpose: 'unlabelled', agent_id: 'old-agent', project: 'demo', command: 'put', outcome: 'success', execution_group_id: 'test-group' };
+  const before = ui.calls.length;
+  await ui.fire('calls-more');
+  for (const [name, value] of Object.entries(filters)) {
+    const id = 'calls-' + ({ agent_id: 'agent', execution_group_id: 'group' }[name] || name);
+    ui.$(id).value = name === 'command' ? ' put ' : value;
+    await ui.fire(id, 'change');
+  }
+  await ui.fire('calls-more');
+  assert.match(ui.$('calls-more').textContent, /5/);
+  assert.equal(ui.calls.length, before);
+  await ui.fire('calls-filters', 'submit');
+  const second = { ...filters, cursor: 'opaque+/=&1' };
+  callRequest(ui, filters).reply(callResults([callEvent], second.cursor)); await tick();
+  assert.match(ui.$('calls-page').textContent, /第 1 页.*本页 1 条/);
+  assert(ui.$('calls-previous').disabled && !ui.$('calls-next').disabled);
+  ui.$('calls-project').value = 'draft';
+  await ui.fire('calls-next');
+  assert(ui.$('calls-previous').disabled && ui.$('calls-next').disabled);
+  callRequest(ui, second).reply({ error: 'private-failure' }, 503); await tick();
+  assert.match(ui.$('calls-state').textContent, /503/);
+  assert.doesNotMatch(ui.$('calls-state').textContent, /private-failure/);
+  assert(!ui.$('calls-retry').hidden && !ui.$('calls-previous').disabled);
+  await ui.fire('calls-retry');
+  callRequest(ui, second).reply(callResults([callEvent], 'next-2')); await tick();
+  await ui.fire('calls-next');
+  callRequest(ui, { ...filters, cursor: 'next-2' }).reply(callResults()); await tick();
+  assert.match(ui.$('calls-page').textContent, /第 3 页/);
+  assert(ui.$('calls-next').disabled);
+  await ui.fire('calls-previous');
+  callRequest(ui, second).reply(callResults([callEvent], 'next-2')); await tick();
+  await ui.fire('calls-previous');
+  callRequest(ui, filters).reply(callResults([callEvent], second.cursor)); await tick();
+  await ui.fire('calls-next');
+  callRequest(ui, second).reply({}, 400); await tick();
+  assert.match(ui.$('calls-state').textContent, /刷新/);
+  const refresh = ui.fire('refresh'); await tick();
+  callRequest(ui, { ...filters, project: 'draft' }).reply(callResults()); await refresh;
+  assert(ui.$('calls-previous').disabled);
+  await ui.fire('calls-reset');
+  callRequest(ui).reply(callResults()); await tick();
+  assert(ui.$('calls-extra').hidden && ui.$('calls-retry').hidden);
+});
+
+test('calls: late results cannot replace a query or survive navigation, logout or tenant change', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-a']]));
+  await login(ui);
+  const opening = ui.fire('nav-calls'); await tick();
+  const old = callRequest(ui);
+  let finish;
+  old.reply(() => new Promise((resolve) => { finish = resolve; })); await tick();
+  ui.$('calls-command').value = 'finish'; await ui.fire('calls-filters', 'submit');
+  assert(old.options.signal.aborted);
+  callRequest(ui, { command: 'finish' }).reply(callResults([{ ...callEvent, command: 'finish' }])); await tick();
+  finish(callResults([], 'stale-cursor')); await opening;
+  assert.match(ui.$('calls-list').textContent, /finish/);
+  assert(ui.$('calls-next').disabled);
+  await ui.fire('calls-filters', 'submit');
+  const leaving = last(ui, '/calls?');
+  await ui.fire('nav-diagnosis');
+  assert(leaving.options.signal.aborted);
+  leaving.reply({}, 401); await tick();
+  assert.equal(ui.$('calls-list').textContent, '');
+  assert(!ui.$('workspace').hidden);
+  const again = ui.fire('nav-calls'); await tick();
+  callRequest(ui).reply(callResults([callEvent], 'private-cursor')); await again;
+  await ui.fire('calls-more'); ui.$('calls-project').value = 'private-project';
+  await ui.fire('calls-next'); const previousTenant = last(ui, 'private-cursor');
+  await ui.fire('logout');
+  assert(previousTenant.options.signal.aborted);
+  assert.equal(ui.$('calls-project').value, '');
+  assert.equal(ui.$('calls-agents').textContent, '');
+  assert.equal(ui.$('calls-state').textContent, '');
+  assert.equal(ui.$('calls-page').textContent, '');
+  assert(ui.$('calls-extra').hidden && ui.$('calls-previous').disabled && ui.$('calls-next').disabled);
+  ui.$('admin-tenant').value = 'team-b'; await ui.fire('admin-tenant', 'change');
+  await login(ui);
+  const next = ui.fire('nav-calls'); await tick();
+  const current = callRequest(ui);
+  assert.equal(current.options.headers['X-Harness-Tenant'], 'team-b');
+  current.reply(callResults([])); await next;
+  previousTenant.reply(callResults()); await tick();
+  assert.equal(ui.$('calls-list').textContent, '');
+  assert.match(ui.$('calls-state').textContent, /暂无调用/);
+});
+
+test('calls: an expired session clears the page and same-tenant login starts at the newest results', async () => {
+  const ui = setup(); await login(ui);
+  const opening = ui.fire('nav-calls'); await tick();
+  callRequest(ui).reply(callResults()); await opening;
+  ui.$('calls-outcome').value = 'retry';
+  await ui.fire('calls-filters', 'submit');
+  callRequest(ui, { outcome: 'retry' }).reply(callResults([{ ...callEvent, retry: true }], 'old-page')); await tick();
+  await ui.fire('calls-next');
+  callRequest(ui, { outcome: 'retry', cursor: 'old-page' }).reply({}, 401); await tick();
+  assert(ui.$('workspace').hidden && ui.$('admin-tenant').disabled);
+  assert.equal(ui.$('calls-list').textContent, '');
+  assert.equal(ui.$('calls-state').textContent, '');
+  ui.$('admin-password').value = fixturePassword;
+  const returning = ui.fire('login-form', 'submit'); await tick();
+  last(ui, '/login').reply({ authenticated: true }); await tick();
+  last(ui, '/overview').reply(overview); await tick();
+  callRequest(ui, { outcome: 'retry' }).reply(callResults([])); await returning;
+  assert(!ui.$('calls-view').hidden && !ui.$('workspace').hidden);
+  assert(ui.$('calls-previous').disabled && ui.$('calls-next').disabled);
+  assert.match(ui.$('calls-state').textContent, /暂无调用/);
+});
+
 test('console: runtime command summaries, actual samples and opt-in cached disk capacity', async () => {
   const ui = setup(); await login(ui);
   assert(!ui.calls.some((call) => call.path.includes('/storage')), 'runtime never requests a disk scan');

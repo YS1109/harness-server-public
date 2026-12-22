@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -16,7 +16,36 @@ use std::{
     time::Instant,
 };
 
+mod calls;
+pub(crate) use calls::CallQuery;
+
 const MAX_DAY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_EVENT_BYTES: u64 = 4096;
+
+#[derive(Default, Serialize)]
+struct Coverage {
+    unreadable_files: u64,
+    malformed_events: u64,
+    dropped_events_this_process: u64,
+}
+
+fn valid_id(s: &str) -> bool {
+    crate::document::slug(s).is_ok() && crate::document::reject_secrets(s).is_ok()
+}
+
+pub(crate) fn safe_id(s: &str) -> Option<String> {
+    valid_id(s).then(|| s.to_owned())
+}
+
+// Only the project segment of an accepted logical project path, never the
+// document name of a topic, a caller's search string or a filesystem path.
+pub(crate) fn document_project(path: &str) -> Option<&str> {
+    let tail = path.strip_prefix("memory/project/")?;
+    match tail.split_once('/') {
+        Some((project, _)) => Some(project),
+        None => tail.strip_suffix(".md"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +96,9 @@ impl RouteResult {
 
 #[derive(Serialize, Deserialize)]
 pub struct Event {
+    /// Verified identity only. Older records and anonymous legacy credentials have none.
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub purpose: Option<Purpose>,
     #[serde(default)]
@@ -98,6 +130,32 @@ pub struct Event {
     /// Unicode scalar values in returned content, not tokens or observed reading.
     pub returned_characters: Option<u64>,
     pub handoff_characters: Option<u64>,
+}
+
+impl Event {
+    // Only structured metadata may leave the ledger, even when an existing JSONL
+    // file has extra fields or somebody wrote a full error into a code field.
+    fn valid(&self) -> bool {
+        self.handler_ms.is_finite()
+            && self.handler_ms >= 0.0
+            && valid_id(&self.namespace)
+            && valid_id(&self.command)
+            && self.agent_id.as_deref().is_none_or(valid_id)
+            && self.project.as_deref().is_none_or(valid_id)
+            && self.execution_group_id.as_deref().is_none_or(valid_id)
+            && self.event_id.as_deref().is_none_or(valid_id)
+            && self.protocol.as_deref().is_none_or(valid_id)
+            && self.service_version.as_deref().is_none_or(|s| {
+                s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+                    && crate::document::reject_secrets(s).is_ok()
+            })
+            && matches!(
+                self.error_code.as_deref(),
+                None | Some("forbidden" | "validation" | "conflict" | "not_found" | "storage")
+            )
+    }
 }
 #[derive(Default, Serialize)]
 pub struct Summary {
@@ -254,13 +312,28 @@ impl Ledger {
         }
     }
     pub fn record(&self, event: &Event) {
-        if self.append(event).is_err() {
+        if event.project.as_deref() == Some("daily") {
+            return;
+        }
+        if !event.valid() || self.append(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         // A report racing with append cannot cache an older snapshot as current.
         self.generation.fetch_add(1, Ordering::Release);
     }
+    // A tenant's .runtime or metrics directory must not alias another ledger.
+    fn check_directory(&self) -> std::io::Result<()> {
+        for dir in self.directory.ancestors().take(2) {
+            match fs::symlink_metadata(dir) {
+                Ok(m) if !m.is_dir() => return Err(std::io::ErrorKind::InvalidInput.into()),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
     fn append(&self, e: &Event) -> std::io::Result<()> {
+        self.check_directory()?;
         fs::create_dir_all(&self.directory)?;
         let path = self
             .directory
@@ -282,7 +355,52 @@ impl Ledger {
         }
         let mut line = serde_json::to_vec(e)?;
         line.push(b'\n');
+        if line.len() as u64 > MAX_EVENT_BYTES {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
         file.write_all(&line)
+    }
+    // Both admin pages and aggregate reports read the same typed, bounded daily files.
+    // No Store lock, no directory scan, and no shared file lock that could drop appends.
+    fn scan_day(
+        &self,
+        date: chrono::NaiveDate,
+        coverage: &mut Coverage,
+        mut visit: impl FnMut(usize, Event),
+    ) {
+        let path = self.directory.join(format!("{date}.jsonl"));
+        let file = match self.check_directory().and_then(|_| {
+            let m = fs::symlink_metadata(&path)?;
+            if !m.is_file() || m.len() > MAX_DAY_BYTES + MAX_EVENT_BYTES {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            fs::File::open(path)
+        }) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                coverage.unreadable_files += 1;
+                return;
+            }
+        };
+        let reader = BufReader::new(file.take(MAX_DAY_BYTES + MAX_EVENT_BYTES));
+        for (index, line) in reader.split(b'\n').enumerate() {
+            let Ok(bytes) = line else {
+                coverage.unreadable_files += 1;
+                break;
+            };
+            let event = (bytes.len() as u64 <= MAX_EVENT_BYTES)
+                .then(|| serde_json::from_slice::<Event>(&bytes).ok())
+                .flatten();
+            let Some(event) = event.filter(|e| e.timestamp.date_naive() == date && e.valid())
+            else {
+                coverage.malformed_events += 1;
+                continue;
+            };
+            if event.project.as_deref() != Some("daily") {
+                visit(index, event);
+            }
+        }
     }
     pub fn report(
         &self,
@@ -324,49 +442,19 @@ impl Ledger {
         let mut groups = BTreeMap::<String, Summary>::new();
         let mut commands = BTreeMap::<String, Summary>::new();
         let mut purposes = BTreeMap::<Purpose, Summary>::new();
-        let mut unreadable = 0u64;
-        let mut malformed = 0u64;
+        let mut coverage = Coverage::default();
         let mut first: Option<DateTime<Utc>> = None;
         // Enumerate only the requested dates; no historical directory scan on business calls.
         for day in 0..=days {
-            let date = (now - Duration::days(i64::from(day)))
-                .format("%Y-%m-%d")
-                .to_string();
-            let path = self.directory.join(format!("{date}.jsonl"));
-            let file = match fs::File::open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    unreadable += 1;
-                    continue;
-                }
-            };
-            if file
-                .metadata()
-                .map_or(true, |m| m.len() > MAX_DAY_BYTES + 4096)
-            {
-                unreadable += 1;
-                continue;
-            }
-            for line in BufReader::new(file).lines() {
-                let event: Event = match line.ok().and_then(|s| serde_json::from_str(&s).ok()) {
-                    Some(e) => e,
-                    None => {
-                        malformed += 1;
-                        continue;
-                    }
-                };
+            let date = (now - Duration::days(i64::from(day))).date_naive();
+            self.scan_day(date, &mut coverage, |_, event| {
                 if event.timestamp < cutoff
                     || event.timestamp > now
                     || namespace.is_some_and(|n| n != event.namespace)
                     || project.is_some_and(|p| event.project.as_deref() != Some(p))
                     || purpose.is_some_and(|p| event.purpose.unwrap_or(Purpose::Unlabelled) != p)
                 {
-                    continue;
-                }
-                if !event.handler_ms.is_finite() || event.handler_ms < 0.0 {
-                    malformed += 1;
-                    continue;
+                    return;
                 }
                 first = Some(first.map_or(event.timestamp, |old| old.min(event.timestamp)));
                 groups
@@ -382,7 +470,7 @@ impl Ledger {
                     .or_default()
                     .add(&event);
                 all.add(&event);
-            }
+            });
         }
         all.finish();
         for s in commands.values_mut() {
@@ -398,7 +486,8 @@ impl Ledger {
                 json!({"id":id,"metrics":s})
             })
             .collect();
-        let result = json!({"sample_at":now,"cache_hit":false,"cache_age_seconds":0,"command_metrics":commands,"purpose_metrics":purposes,"purpose_filter":purpose,"purpose_scope":"用途由调用方显式标注；未标注和历史缺失保持unlabelled，不推断任务归属。","metrics":all,"namespaces":groups,"window_days":days,"observed_since":first,"window_start":cutoff,"coverage_scope":"全局采集健康；无法归属空间的损坏记录与进程丢弃不按空间拆分。","coverage":{"malformed_events":malformed,"unreadable_files":unreadable,"dropped_events_this_process":self.dropped.load(Ordering::Relaxed)},"metrics_scope":"仅成功采集且进入业务处理器的调用；服务业务处理耗时含锁等待、逻辑与提交，不含鉴权/解析、执行队列等待、采集追加、模型思考、客户端启动及网络往返；鉴权/解析失败和health/stats/daily不采集。历史不会从旧日志补算。管理文档保存另计maintenance；诊断预览与统计查询不采集。","net_benefit":"尚未测量"});
+        coverage.dropped_events_this_process = self.dropped.load(Ordering::Relaxed);
+        let result = json!({"sample_at":now,"cache_hit":false,"cache_age_seconds":0,"command_metrics":commands,"purpose_metrics":purposes,"purpose_filter":purpose,"purpose_scope":"用途由调用方显式标注；未标注和历史缺失保持unlabelled，不推断任务归属。","metrics":all,"namespaces":groups,"window_days":days,"observed_since":first,"window_start":cutoff,"coverage_scope":"全局采集健康；无法归属空间的损坏记录与进程丢弃不按空间拆分。","coverage":coverage,"metrics_scope":"仅成功采集且进入业务处理器的调用；服务业务处理耗时含锁等待、逻辑与提交，不含鉴权/解析、执行队列等待、采集追加、模型思考、客户端启动及网络往返；鉴权/解析失败和health/stats/daily不采集。历史不会从旧日志补算。管理文档保存另计maintenance；诊断预览与统计查询不采集。","net_benefit":"尚未测量"});
         if let Ok(mut cache) = self.cache.lock() {
             if cache.len() >= 32 {
                 cache.clear();
@@ -412,6 +501,7 @@ impl Ledger {
 impl Ledger {
     /// Explicit offline maintenance. The server command holds the Store writer lock.
     pub fn retention(&self, apply: bool, now: DateTime<Utc>) -> std::io::Result<Value> {
+        self.check_directory()?;
         let cutoff = (now - Duration::days(90)).date_naive();
         let mut expired = Vec::new();
         let entries = match fs::read_dir(&self.directory) {
@@ -451,6 +541,7 @@ mod tests {
     use super::*;
     fn event(now: DateTime<Utc>, ms: f64, ns: &str) -> Event {
         Event {
+            agent_id: None,
             purpose: None,
             event_id: Some(uuid::Uuid::new_v4().to_string()),
             service_version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -473,6 +564,123 @@ mod tests {
             handoff_characters: None,
         }
     }
+    #[test]
+    fn calls_use_a_stable_window_and_tie_breaker_without_legacy_event_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp.path());
+        let now: DateTime<Utc> = "2026-01-09T00:01:00Z".parse().unwrap();
+        // Unordered appends, identical timestamps, UTC midnight and the inclusive cutoff.
+        for (age, ms) in [
+            (1, 2.),
+            (10, 1.),
+            (1, 3.),
+            (90, 4.),
+            (86_400, 5.),
+            (86_401, 6.),
+            (-1, 7.),
+        ] {
+            let mut row = event(now - Duration::seconds(age), ms, "shared");
+            row.event_id = None;
+            ledger.record(&row);
+        }
+        let page = |cursor: Option<&str>, at| {
+            ledger.calls(
+                serde_json::from_value(json!({
+                    "cursor":cursor, "limit":2, "purpose":"unlabelled"
+                }))
+                .unwrap(),
+                at,
+            )
+        };
+        let times = |v: &Value| {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["handler_ms"].as_f64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let first = page(None, now).unwrap();
+        assert_eq!(times(&first), [3., 2.]);
+        assert!(first["items"][0]["agent_id"].is_null());
+        ledger.record(&event(now, 99., "shared"));
+        let next = first["next_cursor"].as_str().unwrap();
+        let second = page(Some(next), now + Duration::minutes(1)).unwrap();
+        assert_eq!(second["sample_at"], first["sample_at"]);
+        assert_eq!(times(&second), [1., 4.]);
+        let last = page(second["next_cursor"].as_str(), now + Duration::minutes(2)).unwrap();
+        assert_eq!(times(&last), [5.]);
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(times(&page(None, now).unwrap()), [99., 3.]);
+        assert!(page(Some(next), now + Duration::hours(2)).is_err());
+        assert!(page(Some(next), now - Duration::seconds(1)).is_err());
+        assert!(page(Some("0.0.0"), now).is_err());
+    }
+
+    #[test]
+    fn calls_project_only_safe_fields_and_report_damaged_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp.path());
+        let now = Utc::now();
+        let row = event(now, 3., "shared");
+        let mut legacy = json!(row);
+        legacy.as_object_mut().unwrap().remove("agent_id");
+        legacy["scenario"] = json!("private-marker");
+        legacy["error_message"] = json!("private-marker");
+        let mut damaged = legacy.clone();
+        damaged["error_code"] = json!("private-marker: full explanation");
+        fs::create_dir_all(&ledger.directory).unwrap();
+        fs::write(
+            ledger.directory.join(format!("{}.jsonl", now.date_naive())),
+            format!("{legacy}\n{damaged}\nbroken\n"),
+        )
+        .unwrap();
+        fs::create_dir(
+            ledger
+                .directory
+                .join(format!("{}.jsonl", (now - Duration::days(1)).date_naive())),
+        )
+        .unwrap();
+        let log = ledger.calls(CallQuery::default(), now).unwrap();
+        assert_eq!(log["items"].as_array().unwrap().len(), 1);
+        assert!(log["items"][0]["agent_id"].is_null());
+        assert!(!log.to_string().contains("private-marker"));
+        assert_eq!(log["coverage"]["malformed_events"], 2);
+        assert_eq!(log["coverage"]["unreadable_files"], 1);
+        assert_eq!(
+            ledger.report(1, None, None, now)["metrics"]["observed_calls"],
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_runtime_directories_do_not_bridge_tenant_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let a = Ledger::new(&temp.path().join("a"));
+        let b = Ledger::new(&temp.path().join("b"));
+        a.record(&event(now, 1., "shared"));
+        fs::create_dir(temp.path().join("b")).unwrap();
+        std::os::unix::fs::symlink(
+            temp.path().join("a/.runtime"),
+            temp.path().join("b/.runtime"),
+        )
+        .unwrap();
+        b.record(&event(now, 2., "shared"));
+        let log = b.calls(CallQuery::default(), now).unwrap();
+        assert_eq!(log["items"], json!([]));
+        assert_eq!(log["coverage"]["dropped_events_this_process"], 1);
+        assert!(b.retention(true, now).is_err());
+        assert_eq!(
+            a.calls(CallQuery::default(), now).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn windows_percentiles_unknowns_and_corruption_are_explicit() {
         let temp = tempfile::tempdir().unwrap();

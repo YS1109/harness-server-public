@@ -5,12 +5,20 @@
   const kinds = { project: '项目', project_topic: '专题', process: '流程', template: '模板', session: '会话', workstream: '工作流', execution_task: '执行任务', execution_attempt: '执行尝试', execution_context: '执行上下文', log: '日志' };
   const statuses = { ACTIVE: '使用中', ARCHIVED: '已归档', IDLE: '空闲', COMPLETED: '已完成', WAITING_USER: '等待用户', QUEUED: '排队中', DISPATCHING: '分派中', RUNNING: '运行中', RECONCILING: '核对中', SUCCEEDED: '已成功', FAILED: '失败', CANCELLED: '已取消', PENDING: '待回复', SENT: '已回复', DELIVERED: '已送达', NONE: '尚无回复', UNKNOWN: '结果未知' };
   const documentStatuses = ['ACTIVE', 'ARCHIVED', 'IDLE', 'RUNNING', 'WAITING_USER', 'COMPLETED'];
+  const purposeNames = { task:'日常任务', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
+  const diagnosticLabels = { field_format: '字段格式', body_budget: '正文预算', other_validation: '其他校验', unclassified: '未分类（含历史）', auto: '已选择专题（含显式指定）', candidates: '仅候选摘要', none: '无专题或候选', unknown: '未观测/失败（含历史）' };
   const state = { authenticated: false, tenant: '', reauth: false, resumeDialog: null, epoch: 0, overview: null, namespace: null, view: 'runtime', tab: 'content', offset: 0, kind: '', project: '', query: '', status: '', sort: 'path', total: 0, remaining: 0, documentsBusy: false, documentSequence: 0, previewSequence: 0, overviewSequence: 0, runtimeSequence: 0, browseSequence: 0, browseBusy: false, browseOffset: 0, browseRemaining: 0, browseFilters: null, browsePages: {}, runtimeCache: new Map(), runtimeDisplayed: null, storageReport: null, storageSequence: 0, routingCache: new Map(), pending: null, mutationBusy: false, fresh: false, editor: null, dirty: false };
   Object.assign(state, { knowledgeOffset: 0, knowledgeRemaining: 0, knowledgeSequence: 0, knowledgeBusy: false, documentSequenceEdit: 0, diagnosisSequence: 0, templateSequence: 0, template: null, previewData: null });
   Object.assign(state, { accessId: null, accessReads: [], copySequence: 0, accessStale: false, pairing: null, pairingTarget: null });
   const pairingsPath = '/admin/api/pairings';
   const controllers = new Set();
   const readControllers = new Map();
+  const callFields = {
+    days: 'calls-days', outcome: 'calls-outcome', command: 'calls-command',
+    namespace: 'calls-namespace', agent_id: 'calls-agent', project: 'calls-project',
+    purpose: 'calls-purpose', execution_group_id: 'calls-group',
+  };
+  let callPage = null;
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -176,7 +184,7 @@
       node.append(label); nav.append(node);
     }
     if (!matches.length) nav.append(element('p', query ? '没有匹配的空间' : '暂无空间', 'hint'));
-    for (const [id, view] of [['global-agents', 'agents'], ['nav-runtime', 'runtime'], ['nav-documents', 'documents'], ['nav-diagnosis', 'diagnosis'], ['nav-handoffs', 'handoffs'], ['nav-executions', 'executions']]) {
+    for (const [id, view] of [['global-agents', 'agents'], ['nav-runtime', 'runtime'], ['nav-calls', 'calls'], ['nav-documents', 'documents'], ['nav-diagnosis', 'diagnosis'], ['nav-handoffs', 'handoffs'], ['nav-executions', 'executions']]) {
       $(id).classList.toggle('active', state.view === view);
       if (state.view === view) $(id).setAttribute('aria-current', 'page');
       else $(id).removeAttribute('aria-current');
@@ -187,6 +195,7 @@
     $('namespace-view').hidden = !namespace || state.view !== 'namespace';
     $('agents-view').hidden = state.view !== 'agents';
     $('runtime-view').hidden = state.view !== 'runtime';
+    $('calls-view').hidden = state.view !== 'calls';
     $('browse-view').hidden = !['handoffs', 'executions'].includes(state.view);
     $('knowledge-view').hidden = state.view !== 'documents';
     $('diagnosis-view').hidden = state.view !== 'diagnosis';
@@ -803,17 +812,20 @@
     values.forEach((value) => { const option = element('option', statusLabel(value)); option.value = value; select.append(option); });
   }
   function populateSpaces() {
-    for (const id of ['runtime-namespace', 'browse-namespace', 'knowledge-namespace', 'diagnosis-spaces']) {
+    for (const id of ['runtime-namespace', 'calls-namespace', 'browse-namespace', 'knowledge-namespace', 'diagnosis-spaces']) {
       const select = $(id); const previous = select.value;
       select.replaceChildren();
-      if (id === 'runtime-namespace' || id === 'knowledge-namespace') { const all = element('option', '全部空间（全局）'); all.value = ''; select.append(all); }
+      const allowAll = ['runtime-namespace', 'calls-namespace', 'knowledge-namespace'].includes(id);
+      if (allowAll) appendOption(select, '', '全部空间（全局）');
       namespaces().forEach((space) => {
         const option = element('option', spaceLabel(space)); option.title = space.id;
         option.value = space.id; select.append(option);
       });
-      select.value = [...select.options].some((option) => option.value === previous) ? previous : (['runtime-namespace','knowledge-namespace'].includes(id) ? '' : state.namespace || '');
+      select.value = [...select.options].some((option) => option.value === previous) ? previous : (allowAll ? '' : state.namespace || '');
       if (id === 'diagnosis-spaces' && ![...select.options].some((o) => o.selected)) [...select.options].forEach((o) => { o.selected = o.value === 'shared'; });
     }
+    $('calls-agents').replaceChildren();
+    for (const agent of agents()) appendOption($('calls-agents'), agent.id, agent.name || agent.id);
   }
   function clearRuntime() {
     state.runtimeSequence++; cancelRead('runtime'); cancelRead('routing');
@@ -830,6 +842,7 @@
   }
   function clearViewReads() {
     clearRuntime(); clearBrowse(); clearDocuments();
+    clearCalls();
     cancelRead('knowledge'); state.knowledgeSequence++; state.knowledgeBusy = false;
     cancelRead('diagnosis'); state.diagnosisSequence++; $('diagnosis-submit').disabled = false;
   }
@@ -889,18 +902,159 @@
     };
     if (state.browseFilters.namespace) state.namespace = state.browseFilters.namespace;
   }
-  async function selectView(view) {
+  async function selectView(view, callFilters) {
     if (!closeEditor()) return;
     rememberBrowse(); clearViewReads(); state.view = view;
     if (view === 'handoffs' || view === 'executions') configureBrowse();
+    if (view === 'calls') setCallFilters(callFilters);
     renderNavigation(); renderNamespace(); updateControls();
     await loadCurrentView();
   }
   async function loadCurrentView() {
     if (state.view === 'runtime') await loadRuntime();
+    else if (state.view === 'calls') await loadCalls();
     else if (['handoffs', 'executions'].includes(state.view)) await loadBrowse();
     else if (state.view === 'namespace' && state.tab === 'content') await loadDocuments();
     else if (state.view === 'documents') await loadKnowledge();
+  }
+  function showCallFilters(expanded) {
+    $('calls-extra').hidden = !expanded;
+    $('calls-more').setAttribute('aria-expanded', String(expanded));
+    const count = [...$('calls-extra').querySelectorAll('input, select')].filter((field) => field.value.trim()).length;
+    $('calls-more').textContent = expanded ? '收起筛选' : count ? `更多筛选 (${count})` : '更多筛选';
+  }
+  function setCallFilters(filters = {}) {
+    $('calls-filters').reset();
+    for (const [key, value] of Object.entries(filters)) $(callFields[key]).value = value;
+    showCallFilters(!!(filters.namespace || filters.purpose || filters.execution_group_id));
+  }
+  function callQuery() {
+    const query = new URLSearchParams();
+    for (const [key, id] of Object.entries(callFields)) {
+      const value = $(id).value.trim();
+      if (value) query.set(key, value);
+    }
+    return query;
+  }
+  function clearCalls() {
+    cancelRead('calls'); callPage = null;
+    $('calls-list').replaceChildren();
+    $('calls-list').setAttribute('aria-busy', 'false');
+    $('calls-state').textContent = ''; $('calls-page').textContent = '';
+    $('calls-retry').hidden = true;
+    $('calls-previous').disabled = $('calls-next').disabled = true;
+  }
+  function callStatus(event) {
+    if (event.success === false) return element('span', '失败', 'badge failure');
+    if (event.success !== true) return element('span', '未知', 'badge archived');
+    if (event.retry) return element('span', '幂等重放', 'badge replay');
+    return element('span', '成功', 'badge');
+  }
+  function callDetails(event) {
+    const fields = element('dl', undefined, 'call-fields');
+    function add(label, value) {
+      const pair = element('div');
+      const description = element('dd', value || '—');
+      pair.append(element('dt', label), description);
+      fields.append(pair);
+      return description;
+    }
+    if (event.success === false || event.error_code || event.validation_reason) {
+      const labels = { validation: '参数校验失败', conflict: '版本或状态冲突', forbidden: '权限不足', not_found: '记录不存在', storage: '存储操作失败' };
+      const reason = labels[event.error_code];
+      add('错误类型', reason ? `${reason} · ${event.error_code}` : event.error_code);
+      if (event.error_code === 'validation' || event.validation_reason) {
+        add('校验分类', diagnosticLabels[event.validation_reason] || event.validation_reason || '未分类');
+      }
+    }
+    add('锁等待', number(event.lock_wait_ms, ' ms'));
+    add('操作', number(event.operation_ms, ' ms'));
+    add('提交', number(event.commit_ms, ' ms'));
+    add('返回字符', number(event.returned_characters));
+    add('交接字符', number(event.handoff_characters));
+    if (['route', 'start'].includes(event.command)) add('路由结果', diagnosticLabels[event.route_result] || event.route_result || '未观测');
+    add('用途', purposeNames[event.purpose || 'unlabelled'] || event.purpose);
+    add('协议', event.protocol);
+    add('服务版本', event.service_version);
+    add('Agent ID', event.agent_id);
+    add('空间 ID', event.namespace);
+    add('事件 ID', event.event_id);
+    const group = event.execution_group_id;
+    if (group) {
+      const field = add('执行组', group);
+      const sameGroup = button('查看同组', () => {
+        setCallFilters({ days: callPage.filters.get('days'), execution_group_id: group });
+        loadCalls();
+        $('calls-title').scrollIntoView?.();
+      }, 'text-link');
+      sameGroup.title = '保留时间范围，仅按此执行组查询';
+      field.append(sameGroup);
+    }
+    return fields;
+  }
+  function callRow(event) {
+    const row = element('details', undefined, 'call-row');
+    const summary = element('summary', undefined, 'call-grid');
+    const time = element('time', dateLabel(event.timestamp));
+    if (event.timestamp) { time.dateTime = event.timestamp; time.title = event.timestamp; }
+    const agent = agents().find((item) => item.id === event.agent_id);
+    const agentName = event.protocol === 'admin' ? '管理后台' : agent?.name || event.agent_id || '未知';
+    const space = namespaces().find((item) => item.id === event.namespace);
+    const scope = element('span', event.project || '—', 'call-scope');
+    scope.append(element('small', space ? spaceLabel(space) : event.namespace || '—'));
+    summary.append(time, element('strong', event.command || '—'), element('span', agentName, 'call-agent'),
+      scope, callStatus(event), element('span', number(event.handler_ms, ' ms'), 'call-duration'));
+    row.append(summary, callDetails(event));
+    return row;
+  }
+  function renderCalls(data) {
+    const list = $('calls-list');
+    if (data.items.length) {
+      const header = element('div', undefined, 'call-grid call-header');
+      for (const label of ['本地时间', '命令', 'Agent', '项目 / 空间', '状态', '处理耗时']) header.append(element('span', label));
+      list.append(header, ...data.items.map(callRow));
+    }
+    const messages = [];
+    if (!data.items.length) messages.push('当前范围暂无调用记录');
+    if (data.sample_at) messages.push(`采样于 ${dateLabel(data.sample_at)}`);
+    const coverage = data.coverage || {};
+    for (const [label, count] of [['损坏事件', coverage.malformed_events], ['不可读文件', coverage.unreadable_files], ['本进程丢弃事件', coverage.dropped_events_this_process]]) {
+      if (count > 0) messages.push(`${label} ${number(count)}`);
+    }
+    $('calls-state').textContent = messages.join(' · ');
+    $('calls-retry').hidden = data.items.length > 0;
+    $('calls-page').textContent = `第 ${callPage.cursors.length + 1} 页 · 本页 ${data.items.length} 条`;
+  }
+  async function loadCalls(filters = callQuery(), cursors = []) {
+    if (!state.authenticated || state.view !== 'calls') return;
+    clearCalls();
+    // Keep each opaque cursor paired with the submitted filters, independent of form edits.
+    const page = { filters, cursors, next: null };
+    callPage = page;
+    const query = new URLSearchParams(filters);
+    query.set('limit', '25');
+    if (cursors.length) query.set('cursor', cursors.at(-1));
+    $('calls-state').textContent = '正在读取调用日志…';
+    $('calls-list').setAttribute('aria-busy', 'true');
+    try {
+      const data = await request(`/admin/api/calls?${query}`, { group: 'calls' });
+      if (callPage !== page) return;
+      if (!Array.isArray(data.items) || (data.next_cursor != null && typeof data.next_cursor !== 'string')) throw new Error('无效响应');
+      renderCalls(data);
+      page.next = data.next_cursor;
+    } catch (error) {
+      if (callPage !== page) return;
+      let message = error.status ? `调用日志读取失败（HTTP ${error.status}）。` : '调用日志读取失败，请检查连接后重试。';
+      if (error.status === 400) message += cursors.length ? '分页可能已过期，请刷新回到最新记录。' : '请检查命令和各项 ID 是否正确。';
+      $('calls-state').textContent = message;
+      $('calls-retry').hidden = false;
+    } finally {
+      if (callPage === page) {
+        $('calls-list').setAttribute('aria-busy', 'false');
+        $('calls-previous').disabled = !cursors.length;
+        $('calls-next').disabled = !page.next;
+      }
+    }
   }
   function metricCard(label, value, hint) {
     const card = element('article', undefined, 'metric-card');
@@ -920,7 +1074,7 @@
     if (!rows.length) emptyRow(body, headers.length, '当前范围暂无观测记录。');
     table.append(body); wrap.append(table); return wrap;
   }
-  function renderRuntime(data) {
+  function renderRuntime(data, query) {
     const root = $('runtime-content');
     const expanded = new Set([...root.querySelectorAll('details')].filter((d) => d.open).map((d) => d.dataset.section));
     root.replaceChildren();
@@ -931,10 +1085,17 @@
       section.append(element('summary', title)); root.append(section); return section;
     }
     const primary = element('div', undefined, 'metric-grid overview-calls');
-    for (const [label, value] of [
-      ['观测调用', number(metrics.observed_calls)], ['失败调用', number(metrics.failures)],
-      ['重试调用', number(metrics.retries)], ['处理耗时 P90', number(metrics.handler_ms_p90, ' ms')],
-    ]) primary.append(metricCard(label, value));
+    const filters = Object.fromEntries(new URLSearchParams(query));
+    for (const [label, value, outcome, action] of [
+      ['观测调用', metrics.observed_calls, '', '查看调用'],
+      ['失败调用', metrics.failures, 'failure', '查看失败'],
+      ['幂等重放', metrics.retries, 'retry', '查看重放'],
+    ]) {
+      const card = metricCard(label, number(value));
+      card.append(button(action, () => selectView('calls', { ...filters, outcome }), 'text-link'));
+      primary.append(card);
+    }
+    primary.append(metricCard('处理耗时 P90', number(metrics.handler_ms_p90, ' ms')));
     root.append(primary);
     const uptime = typeof data.uptime_seconds === 'number' ? `${number(Math.floor(data.uptime_seconds / 3600))} 小时 ${Math.floor(data.uptime_seconds % 3600 / 60)} 分钟` : '未观测';
     const summary = element('div', undefined, 'runtime-meta');
@@ -957,7 +1118,6 @@
     const coverage = data.coverage || {};
     scope.append(element('p', `采集起点：${dateLabel(data.observed_since)}；全局采集健康：损坏事件 ${number(coverage.malformed_events)}，不可读文件 ${number(coverage.unreadable_files)}，本进程丢弃事件 ${number(coverage.dropped_events_this_process)}。`, 'scope-note'));
     content.append(scope);
-    const purposeNames = { task:'日常任务', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
     content.append(element('h2','按调用用途观察'));
     content.append(element('p',data.purpose_scope || '服务尚未返回用途数据，不从历史猜测。','hint'));
     content.append(simpleTable('用途成本',['用途','调用','失败','处理总耗时','处理 P50','返回字符'],Object.entries(data.purpose_metrics || {}).map(([p,m])=>[purposeNames[p] || p,number(m.observed_calls),number(m.failures),number(m.handler_ms_total,' ms'),number(m.handler_ms_p50,' ms'),number(m.returned_characters)])));
@@ -971,7 +1131,6 @@
     content.append(calls, element('p', `当前修订：${storage.revision ?? '未观测'}。${data.storage_scope || '存储容量为全局，空间筛选仅影响调用统计'}。存储不随统计窗口变化。`, 'hint revision-note'));
     content = fold('命令、错误与路由分布');
     const breakdowns = element('div', undefined, 'runtime-breakdowns');
-    const diagnosticLabels = { field_format: '字段格式', body_budget: '正文预算', other_validation: '其他校验', unclassified: '未分类（含历史）', auto: '已选择专题（含显式指定）', candidates: '仅候选摘要', none: '无专题或候选', unknown: '未观测/失败（含历史）' };
     for (const [label, key, name] of [['命令分布', 'commands', '命令'], ['错误分布', 'error_codes', '错误码'], ['校验失败分类', 'validation_reasons', '固定类别'], ['路由返回结果', 'route_results', '结果']]) {
       const section = element('section'); section.append(element('h2', label));
       const values = metrics[key] && typeof metrics[key] === 'object' ? Object.entries(metrics[key]) : [];
@@ -1023,7 +1182,7 @@
     const key = query.toString(); const cached = state.runtimeCache.get(key);
     const scope = `${namespace || '全部空间'} · ${$('runtime-days').value} 天${purpose ? ` · 用途 ${purpose}` : ''}`;
     const retained = cached ? { key, data: cached, scope } : state.runtimeDisplayed;
-    if (retained) renderRuntime(retained.data); else $('runtime-content').replaceChildren();
+    if (retained) renderRuntime(retained.data, retained.key); else $('runtime-content').replaceChildren();
     renderRoutingCached(namespace);
     $('runtime-state').textContent = `正在读取运行快照…${retained ? ` 当前展示上次快照（${retained.scope}）：${sampleLabel(retained.data)}` : ''}`;
     $('runtime-content').setAttribute('aria-busy', 'true');
@@ -1031,7 +1190,7 @@
       const data = await request(`/admin/api/runtime?${query}`, { group: 'runtime' });
       if (epoch !== state.epoch || sequence !== state.runtimeSequence) return;
       if (!data.metrics || !data.storage) throw new Error('无效响应');
-      state.runtimeCache.set(key, data); state.runtimeDisplayed = { key, data, scope }; renderRuntime(data);
+      state.runtimeCache.set(key, data); state.runtimeDisplayed = { key, data, scope }; renderRuntime(data, key);
       $('runtime-state').textContent = `当前展示范围 ${scope} · ${sampleLabel(data)} · 仅手动刷新`;
       connection('已连接', 'online');
       if (Object.prototype.hasOwnProperty.call(data, 'routing_evaluation')) {
@@ -1511,6 +1670,7 @@
     if (state.mutationBusy || !closeEditor()) return;
     closePairing();
     notice('');
+    if (state.view === 'calls') return loadCalls();
     rememberBrowse(); clearViewReads();
     const refreshed = await loadOverview();
     if (refreshed) await loadCurrentView();
@@ -1543,7 +1703,7 @@
     ['namespace-list', 'agents-list', 'member-agent', 'members-body', 'audit-table', 'counts'].forEach((id) => $(id).replaceChildren());
     ['namespace-title', 'namespace-description', 'namespace-id', 'namespace-status', 'limits-text', 'agent-count', 'pending-description', 'namespace-form-note', 'login-error'].forEach((id) => { $(id).textContent = ''; });
     $('namespace-search').value = ''; $('filters').reset(); $('login-form').reset();
-    $('runtime-filters').reset(); $('browse-filters').reset(); populateSpaces();
+    $('runtime-filters').reset(); $('browse-filters').reset(); setCallFilters(); populateSpaces();
     renderNavigation(); renderNamespace();
     $('workspace').hidden = true; $('login-view').hidden = false;
     $('refresh').hidden = true; $('logout').hidden = true;
@@ -1567,6 +1727,7 @@
   }
   function requireLogin() {
     state.authenticated = false; state.reauth = true; state.fresh = false;
+    clearCalls();
     closePairing();
     controllers.forEach((controller) => controller.abort());
     if (state.editor?.type === 'document') state.editor.validated = null;
@@ -1602,6 +1763,7 @@
       if (state.resumeDialog) $(state.resumeDialog).showModal();
       state.resumeDialog = null; updateControls();
       notice(state.pending ? '已重新登录。请重试原请求以确认结果。' : '已重新登录，草稿已保留。保存前请重新校验。');
+      if (state.view === 'calls') await loadCalls();
     } else {
       $('main').focus(); await loadCurrentView();
     }
@@ -1718,10 +1880,24 @@
     $('grant-note').textContent = $('grant-target').value === 'shared' ? '注意：选择 shared 将授予共享空间写权限，并默认将交接写入 shared。' : '填入后请核对下方权限。只有点击保存才会更改授权。';
   });
   $('grant-apply').addEventListener('click', applyPreset);
-  for (const view of ['runtime', 'documents', 'diagnosis', 'handoffs', 'executions']) $(`nav-${view}`).addEventListener('click', () => selectView(view));
+  for (const view of ['runtime', 'calls', 'documents', 'diagnosis', 'handoffs', 'executions']) $(`nav-${view}`).addEventListener('click', () => selectView(view));
   $('read-storage').addEventListener('click', loadStorage);
   $('runtime-filters').addEventListener('submit', (event) => { event.preventDefault(); loadRuntime(); });
   ['runtime-namespace', 'runtime-days', 'runtime-purpose'].forEach((id) => $(id).addEventListener('change', () => $('runtime-filters').requestSubmit()));
+  $('calls-more').addEventListener('click', () => showCallFilters($('calls-extra').hidden));
+  $('calls-filters').addEventListener('submit', (event) => { event.preventDefault(); loadCalls(); });
+  $('calls-reset').addEventListener('click', () => { setCallFilters(); loadCalls(); });
+  $('calls-retry').addEventListener('click', () => {
+    if (callPage && !$('calls-retry').hidden) loadCalls(callPage.filters, callPage.cursors);
+  });
+  for (const id of ['calls-previous', 'calls-next']) {
+    $(id).addEventListener('click', () => {
+      if (!callPage || $(id).disabled) return;
+      const { filters, cursors, next } = callPage;
+      loadCalls(filters, id === 'calls-next' ? [...cursors, next] : cursors.slice(0, -1));
+      $('calls-state').scrollIntoView?.();
+    });
+  }
   $('knowledge-filters').addEventListener('submit',(event)=>{event.preventDefault();state.knowledgeOffset=0;loadKnowledge();});
   $('knowledge-previous').addEventListener('click',()=>{if (!state.knowledgeBusy && state.knowledgeOffset) {state.knowledgeOffset=Math.max(0,state.knowledgeOffset-20);loadKnowledge();}});
   $('knowledge-next').addEventListener('click',()=>{if (!state.knowledgeBusy && state.knowledgeRemaining) {state.knowledgeOffset+=20;loadKnowledge();}});
