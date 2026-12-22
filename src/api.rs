@@ -354,10 +354,14 @@ async fn execute(
 ) -> Result<Json<Value>> {
     tokio::task::spawn_blocking(move || {
         let start = Instant::now();
+        let mut detail = crate::metrics::Detail::default();
+        let mut previous = None;
+        let mut current = None;
         let mut lock_wait_ms=None; let mut commit_ms=None; let mut operation_ms=None;
         let result = (|| {
             let mut store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
             lock_wait_ms=Some(start.elapsed().as_secs_f64()*1000.0);
+            previous = store.revision.clone();
             store.last_commit_ms=None;
             let operation_started=Instant::now();
             let result=(|| {
@@ -435,7 +439,7 @@ async fn execute(
                         let memories=if command=="start" {
                             Some(engine::route_scoped(&state.documents,&access.read_namespaces,&json!({"project":value["project"],"scenario":value["scenario"].as_str().unwrap_or(""),"content":value["content"].as_bool().unwrap_or(false)}))?)
                         } else {None};
-                        let mut response=namespace::transact(
+                        let mut response=namespace::transact_observed(
                             state,
                             &access.namespace,
                             access.inherit_shared,
@@ -473,6 +477,7 @@ async fn execute(
                                 ),
                                 _ => unreachable!(),
                             },
+                            |path, before, after| detail.change(&access.namespace, path, before, after, value["path"].as_str()),
                         )?;
                         if let Some(memories)=memories && response["mode"]!="SKIP" {response["memories"]=memories;}
                         Ok(response)
@@ -488,6 +493,7 @@ async fn execute(
             }
             Ok(response)
             })();
+            current = store.revision.clone();
             commit_ms=store.last_commit_ms;
             operation_ms=Some((operation_started.elapsed().as_secs_f64()*1000.0-commit_ms.unwrap_or(0.0)).max(0.0));
             result
@@ -527,7 +533,9 @@ async fn execute(
             };
             app.metrics.record(&crate::metrics::Event {
                 agent_id: access.agent_id.clone(),
-                purpose: access.purpose,
+                purpose: Some(access.purpose.unwrap_or_else(|| crate::metrics::Purpose::automatic(command, &value))),
+                purpose_auto: Some(access.purpose.is_none()),
+                detail: response.map(|v| detail.complete(command, &access.namespace, v, previous.as_deref(), current.as_deref())),
                 protocol:Some(access.protocol.clone()),
                 execution_group_id:group.and_then(crate::metrics::safe_id),
                 lock_wait_ms, operation_ms, commit_ms,

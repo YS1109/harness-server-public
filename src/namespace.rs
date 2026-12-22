@@ -78,6 +78,26 @@ pub fn transact(
     agent_id: Option<&str>,
     operation: impl FnOnce(&mut State) -> Result<Value>,
 ) -> Result<Value> {
+    transact_observed(
+        state,
+        namespace,
+        inherit_shared,
+        agent_id,
+        operation,
+        |_, _, _| {},
+    )
+}
+
+/// Report actual per-space changes during the existing diff. The observer never
+/// authorizes or persists anything; discard its observations if commit fails.
+pub(crate) fn transact_observed(
+    state: &mut State,
+    namespace: &str,
+    inherit_shared: bool,
+    agent_id: Option<&str>,
+    operation: impl FnOnce(&mut State) -> Result<Value>,
+    mut observe: impl FnMut(&str, Option<&str>, Option<&str>),
+) -> Result<Value> {
     let before = view(&state.documents, namespace, inherit_shared);
     let mut local = State {
         documents: before.clone(),
@@ -90,16 +110,19 @@ pub fn transact(
     // Only changes in this view enter the same original transaction. Inherited memory
     // is not duplicated by an ordinary start/finish; explicit changes create overrides.
     for path in before.keys() {
-        if !local.documents.contains_key(path) {
-            state.documents.remove(&physical(namespace, path));
+        if !local.documents.contains_key(path)
+            && let Some(old) = state.documents.remove(&physical(namespace, path))
+        {
+            observe(path, Some(&old), None);
         }
     }
     for (path, content) in &local.documents {
         if before.get(path) != Some(content) {
             path_kind(path)?;
-            state
+            let old = state
                 .documents
                 .insert(physical(namespace, path), content.clone());
+            observe(path, old.as_deref(), Some(content));
         }
     }
     annotate(&mut response, &state.documents, namespace);

@@ -41,7 +41,7 @@ struct Args {
     #[arg(long, global = true)]
     timings: bool,
     /// Optional observation label; never changes authorization or write behavior.
-    #[arg(long, global=true, value_parser=["task","maintenance","diagnostic","unlabelled"])]
+    #[arg(long, global=true, value_parser=["task","retrieval","maintenance","diagnostic","unlabelled"])]
     purpose: Option<String>,
     #[command(subcommand)]
     command: Command,

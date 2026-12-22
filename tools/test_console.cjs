@@ -756,6 +756,229 @@ function callRequest(ui, filters = {}) {
   return request;
 }
 
+const topicItem = { kind: 'project_topic', namespace: 'shared', parent: 'demo', id: 'retry', preview: true };
+const historyEvent = {
+  ...callEvent, timestamp: '2026-10-14T23:58:32Z', event_id: 'event&one', purpose_auto: true,
+  detail: {
+    route_outcome: 'ambiguous', topic_count: 7, session_action: 'continued', omitted: 2,
+    items: [
+      { kind: 'session', namespace: 'device', action: 'update', id: 's1', before_characters: 10, characters: 14, preview: true },
+      { ...topicItem, action: 'candidate', characters: 8 },
+      { kind: 'log', namespace: 'device', action: 'append', characters: 5, preview: true },
+      { kind: 'project', namespace: 'shared', action: 'content', id: 'demo', characters: 0, preview: true },
+      { kind: 'process', namespace: 'old-space', action: 'reference', id: 'steps', preview: false },
+      { kind: 'workstream', namespace: 'device', action: 'summary' },
+    ],
+  },
+};
+async function openCalls(ui, items = [historyEvent], cursor = null) {
+  const opening = ui.fire('nav-calls'); await tick();
+  callRequest(ui).reply(callResults(items, cursor)); await opening;
+}
+function historyButton(ui, label) {
+  const control = ui.$('calls-list').querySelectorAll('button').find((node) => node.textContent === label);
+  assert(control, label);
+  return control;
+}
+
+test('calls: retrieval filters and separate purpose, routing, response and change summaries', async () => {
+  const ui = setup(); await login(ui);
+  for (const id of ['runtime-purpose', 'calls-purpose']) {
+    assert(ui.$(id).options.some((option) => option.value === 'retrieval' && option.textContent === '记忆检索'));
+  }
+  ui.$('runtime-purpose').value = 'retrieval';
+  await ui.fire('runtime-filters', 'submit');
+  last(ui, 'purpose=retrieval').reply({ ...runtime, purpose_metrics: { retrieval: { observed_calls: 1 } } }); await tick();
+  assert.match(ui.$('runtime-content').textContent, /记忆检索/);
+  await openCalls(ui, []);
+  ui.$('calls-purpose').value = 'retrieval'; await ui.fire('calls-filters', 'submit');
+  callRequest(ui, { purpose: 'retrieval' }).reply(callResults([{ ...historyEvent, purpose: 'retrieval' }]));
+  await tick();
+  const row = ui.$('calls-list').querySelector('details');
+  const summary = row.querySelector('summary').textContent;
+  assert.match(summary, /记忆检索（自动判定）.*续接会话.*并列.*候选摘要 1.*项目正文 1.*引用 1.*摘要 1.*写入 交接 1、日志 1.*省略 2/);
+  assert.match(row.textContent, /专题总数7/);
+  const [returns, writes] = row.querySelectorAll('ul');
+  assert.match(returns.textContent, /候选摘要公共专题demo \/ retry8 字符.*正文公共项目demo0 字符/);
+  assert.match(returns.textContent, /引用old-space流程steps字符数未知.*摘要设备工作流ID 未记录/);
+  assert.match(writes.textContent, /交接 · 更新设备会话s110 字符 → 14 字符.*日志 · 追加.*新增 5 字符/);
+  assert.equal(row.querySelectorAll('button').length, 5, 'only four previewable items and the group shortcut');
+  row.open = true; await row.dispatch('toggle');
+  assert(!ui.calls.some((request) => request.path.includes('preview')));
+});
+
+test('calls: activity is an exact server filter and shortcuts clear the previous selection', async () => {
+  const ui = setup(); await login(ui);
+  await openCalls(ui, [{ ...callEvent, route_result: 'none' }]);
+  assert.match(ui.$('calls-list').textContent, /未选中专题，也无专题候选/);
+  const menu = ui.$('calls-activity');
+  assert.deepEqual(menu.options.map((option) => [option.value, option.textContent]), [
+    ['', '全部'], ['memory_read', '返回知识正文'], ['candidates', '仅候选专题'],
+    ['missing_project', '无项目入口'], ['no_topics', '暂无启用专题'],
+    ['knowledge_write', '写入长期知识'], ['no_knowledge', '收尾未更新知识'],
+  ]);
+  await ui.fire('calls-more');
+  for (const option of menu.options.slice(1)) {
+    menu.value = option.value;
+    await ui.fire('calls-filters', 'submit');
+    callRequest(ui, { activity: option.value }).reply(callResults([])); await tick();
+    assert(ui.$('calls-state').textContent.includes(option.textContent));
+    assert.match(ui.$('calls-state').textContent, /仅含有读写明细/);
+  }
+  await ui.fire('calls-more');
+  assert.match(ui.$('calls-more').textContent, /1/);
+  await ui.fire('calls-filters', 'submit');
+  const finish = { ...callEvent, command: 'finish', detail: { memory_updates: 0, omitted: 0, items: [] } };
+  callRequest(ui, { activity: 'no_knowledge' }).reply(callResults([finish], 'next')); await tick();
+  assert.match(ui.$('calls-list').textContent, /未更新长期知识.*专题 \/ 流程更新0 项/);
+  menu.value = 'candidates';
+  await ui.fire('calls-next');
+  callRequest(ui, { activity: 'no_knowledge', cursor: 'next' }).reply(callResults([finish])); await tick();
+  assert.match(ui.$('calls-state').textContent, /收尾未更新知识/);
+  await historyButton(ui, '查看同组').click();
+  callRequest(ui, { execution_group_id: 'group-one' }).reply(callResults()); await tick();
+  assert.equal(menu.value, '');
+  menu.value = 'knowledge_write';
+  await ui.fire('calls-reset');
+  callRequest(ui).reply(callResults()); await tick();
+  assert.equal(menu.value, '');
+  assert(ui.$('calls-extra').hidden);
+  assert.doesNotMatch(ui.$('calls-state').textContent, /仅含有读写明细/);
+});
+
+test('calls: page-local groups count replayed reads, separate knowledge from indexes and keep cursors', async () => {
+  const ui = setup(); await login(ui);
+  const finish = {
+    ...callEvent, command: 'finish', purpose_auto: false, handler_ms: 2,
+    detail: { memory_updates: 1, omitted: 0, items: [
+      { ...topicItem, action: 'create' },
+      { action: 'index', kind: 'project', namespace: 'shared', id: 'demo' },
+      { action: 'delete', kind: 'workstream', namespace: 'device', id: 'ws', before_characters: 25 },
+    ] },
+  };
+  const replay = { ...historyEvent, retry: true, handler_ms: 3, detail: {
+    ...historyEvent.detail, items: historyEvent.detail.items.map((item) => ({ ...item, preview: false })),
+  } };
+  const legacy = { ...callEvent, purpose: null, purpose_auto: false, handler_ms: null };
+  const failed = { ...finish, success: false, handler_ms: 0 };
+  const single = { ...callEvent, execution_group_id: null, command: 'list' };
+  await openCalls(ui, [finish, single, replay, failed, single, legacy], 'page-two');
+  const rows = ui.$('calls-list').querySelectorAll('details');
+  assert.match(rows[0].textContent, /日常任务（显式指定）.*长期知识 · 新建.*索引 · 更新.*交接 · 删除.*25 字符 → 已删除.*专题 \/ 流程更新1 项/);
+  assert.match(rows[2].textContent, /幂等重放.*正文 1.*未重复写入.*返回清单.*demo \/ retry/);
+  assert.doesNotMatch(rows[2].textContent, /写入清单|续接会话|查看历史|查看候选摘要/);
+  assert.doesNotMatch(rows[3].textContent, /写入清单|知识更新/);
+  assert.match(rows[5].textContent, /未标注.*读写明细未知/);
+  for (const index of [1, 5]) assert.doesNotMatch(rows[index].textContent, /显式指定|自动判定/);
+  const count = ui.calls.length;
+  await ui.fire('calls-groups');
+  assert.equal(ui.$('calls-groups').attrs['aria-pressed'], 'true');
+  assert.match(ui.$('calls-group-note').textContent, /本页.*跨页/);
+  const [group, a, b] = ui.$('calls-list').children;
+  assert.match(a.textContent, /未分组/); assert.match(b.textContent, /未分组/);
+  assert.equal(group.querySelectorAll('details').length, 4);
+  const summary = group.querySelector('summary').textContent;
+  assert.match(summary, /^demo · finish、start.*本页 4 次请求.*处理合计 5 ms（仅 3 次）/);
+  assert.match(summary, /正文 1.*写入 长期知识 1、索引 1、交接 1.*省略 2.*失败 1.*重放 1.*读写未知 1/);
+  assert.doesNotMatch(summary, /group-one|日志 1/);
+  await ui.fire('calls-requests'); await ui.fire('calls-groups');
+  assert.equal(ui.calls.length, count);
+  ui.$('calls-project').value = 'draft';
+  await ui.fire('calls-next');
+  callRequest(ui, { cursor: 'page-two' }).reply(callResults([finish])); await tick();
+  assert.match(ui.$('calls-list').textContent, /本页 1 次请求/);
+  assert.equal(ui.$('calls-project').value, 'draft');
+  await ui.fire('calls-previous');
+  callRequest(ui).reply(callResults([finish, replay], 'page-two')); await tick();
+  await ui.$('calls-list').querySelector('button').click();
+  callRequest(ui, { execution_group_id: 'group-one' }).reply(callResults([finish, replay])); await tick();
+  assert.equal(ui.$('calls-requests').attrs['aria-pressed'], 'true');
+  assert.equal(ui.$('calls-list').querySelectorAll('details').length, 2);
+});
+
+test('calls: only explicit history clicks send the UTC date and original index, previews remain plain text', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-a']]));
+  await login(ui); await openCalls(ui); await ui.fire('calls-groups');
+  const initial = ui.calls.length;
+  const history = ui.$('call-history');
+  async function show(label, index, data, status = 200) {
+    const opening = historyButton(ui, label).click();
+    const request = last(ui, '/admin/api/calls/preview?');
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(request.path.split('?')[1])),
+      { date: '2026-10-14', event_id: 'event&one', index: String(index) });
+    assert.equal(request.options.headers['X-Harness-Tenant'], 'team-a');
+    assert.equal(request.options.method, 'GET');
+    assert.equal(request.options.cache, 'no-store');
+    assert.equal(request.options.credentials, 'same-origin');
+    assert.equal(history.textContent, '');
+    request.reply(data, status); await opening;
+  }
+  const raw = '<img src=x onerror=alert(1)>private';
+  await show('查看候选摘要', 1, { content: raw });
+  assert.match(ui.$('preview-path').textContent, /公共.*专题.*demo \/ retry/);
+  assert.match(ui.$('preview-title').textContent, /标题与摘要/);
+  assert.equal(history.textContent, raw);
+  assert.equal(history.querySelector('img'), null);
+  await ui.fire('preview-dialog', 'cancel');
+  assert.equal(history.textContent, '');
+  await show('查看历史变更', 0, { before: 'same\nold\nend', content: 'same\nnew\nend' });
+  assert.deepEqual(history.querySelectorAll('pre').map((node) => node.textContent), ['old', 'new', 'same\nold\nend', 'same\nnew\nend']);
+  await show('查看新增片段', 2, { before: 'hidden', content: 'delta' });
+  assert.match(history.textContent, /新增片段delta/); assert.doesNotMatch(history.textContent, /hidden/);
+  await show('查看历史正文', 3, { content: raw });
+  assert.equal(history.textContent, raw);
+  await ui.window.dispatch('pagehide');
+  assert.equal(history.textContent, ''); assert(!ui.$('preview-dialog').open);
+  await show('查看历史正文', 3, { error: 'private-error' }, 404);
+  assert.match(ui.$('preview-state').textContent, /404/);
+  assert.doesNotMatch(ui.$('preview-dialog').textContent, /private/);
+  assert.equal(ui.calls.length, initial + 5, 'no current-document fallback');
+  assert.doesNotMatch([...ui.session.values(), ...ui.preferences.values()].join(''), /private|event&one|retry|delta/);
+});
+
+test('calls: previews abort on replacement, view changes, page changes, expiry and tenant exit', async () => {
+  const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-a']]));
+  await login(ui); await openCalls(ui, [historyEvent], 'two');
+  const history = ui.$('call-history');
+  const stale = historyButton(ui, '查看历史正文').click();
+  const original = last(ui, '/calls/preview?');
+  let finish;
+  original.reply(() => new Promise((resolve) => { finish = resolve; })); await tick();
+  const current = historyButton(ui, '查看候选摘要').click();
+  assert(original.options.signal.aborted);
+  last(ui, '/calls/preview?').reply({ content: 'current' }); await current;
+  finish({ content: 'stale' }); await stale;
+  assert.equal(history.textContent, 'current');
+  await ui.fire('calls-groups');
+  assert.equal(history.textContent, ''); assert(!ui.$('preview-dialog').open);
+  const previous = historyButton(ui, '查看历史正文').click();
+  const oldPage = last(ui, '/calls/preview?');
+  await ui.fire('calls-next');
+  assert(oldPage.options.signal.aborted);
+  callRequest(ui, { cursor: 'two' }).reply(callResults([historyEvent])); await tick();
+  oldPage.reply({}, 401); await previous;
+  assert(!ui.$('workspace').hidden);
+  const expired = historyButton(ui, '查看候选摘要').click();
+  last(ui, '/calls/preview?').reply({}, 401); await expired;
+  assert(ui.$('workspace').hidden && !ui.$('preview-dialog').open);
+  assert.equal(ui.$('calls-list').textContent, '');
+  ui.$('admin-password').value = fixturePassword;
+  const returning = ui.fire('login-form', 'submit'); await tick();
+  last(ui, '/login').reply({ authenticated: true }); await tick();
+  last(ui, '/overview').reply(overview); await tick();
+  callRequest(ui).reply(callResults([historyEvent])); await returning;
+  assert(!ui.$('preview-dialog').open);
+  const oldButton = historyButton(ui, '查看历史正文');
+  const leaving = oldButton.click();
+  const oldTenant = last(ui, '/calls/preview?');
+  await ui.fire('logout'); assert(oldTenant.options.signal.aborted);
+  ui.$('admin-tenant').value = 'team-b'; await ui.fire('admin-tenant', 'change');
+  await login(ui); await openCalls(ui, []);
+  oldTenant.reply({ content: 'tenant-a-content' }); await leaving;
+  const count = ui.calls.length; await oldButton.click(); assert.equal(ui.calls.length, count);
+  assert.equal(history.textContent, ''); assert(!ui.$('preview-dialog').open);
+});
+
 test('calls: on-demand tenant metadata, local time, replay, historic and admin identities, group shortcut', async () => {
   const ui = setup(new Map(), new Map([['harness.console.tenant', 'team-a']]));
   await login(ui, { token: true, catalog: { ...overview, agents: [activeDevice] } });

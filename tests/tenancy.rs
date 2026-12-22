@@ -179,6 +179,47 @@ async fn same_identifiers_documents_shared_memory_and_receipts_are_tenant_local(
                 .to_string()
                 .contains(&format!("{other} shared coding"))
         );
+        let admin = if tenant == "alpha" {
+            ADMIN_ALPHA
+        } else {
+            ADMIN_BETA
+        };
+        let calls = call(
+            &app,
+            Some(tenant),
+            Some(admin),
+            "GET",
+            "/admin/api/calls",
+            Value::Null,
+            None,
+        )
+        .await;
+        let event = &calls.body["items"][0];
+        let docs = event["detail"]["items"].as_array().unwrap();
+        let shared = docs
+            .iter()
+            .position(|item| item["kind"] == "process" && item["namespace"] == "shared")
+            .unwrap();
+        assert_eq!(docs[shared]["action"], "content");
+        let preview = format!(
+            "/admin/api/calls/preview?date={}&event_id={}&index={shared}",
+            &event["timestamp"].as_str().unwrap()[..10],
+            event["event_id"].as_str().unwrap()
+        );
+        let r = call(
+            &app,
+            Some(tenant),
+            Some(admin),
+            "GET",
+            &preview,
+            Value::Null,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r.body["content"],
+            process("coding", &format!("# {tenant} shared coding"))
+        );
         sessions.push(started.body.clone());
         let content = process("notes", &format!("# {tenant} private notes"));
         let put = call(
@@ -639,7 +680,7 @@ async fn call_log_is_tenant_local_admin_only_and_does_not_log_itself() {
             None,
         )
     };
-    let filtered = query("/admin/api/calls?namespace=workspace&agent_id=alice&project=demo&purpose=unlabelled&outcome=failure&command=route").await;
+    let filtered = query("/admin/api/calls?namespace=workspace&agent_id=alice&project=demo&purpose=retrieval&outcome=failure&command=route").await;
     assert_eq!(filtered.status, 200);
     assert_eq!(filtered.headers["cache-control"], "no-store");
     assert_eq!(filtered.headers["x-harness-tenant"], "alpha");
@@ -672,6 +713,42 @@ async fn call_log_is_tenant_local_admin_only_and_does_not_log_itself() {
     let calls = query(path).await.body;
     assert_eq!(calls["items"].as_array().unwrap().len(), 2);
     assert_eq!(calls["window_days"], 1);
+    assert!(rows[0].get("detail").is_none());
+    let good = &calls["items"][1];
+    let entry = &good["detail"]["items"][0];
+    assert_eq!(entry["namespace"], "workspace");
+    assert_eq!(entry["id"], "demo");
+    assert_eq!(good["detail"]["route_outcome"], "no-topics");
+    assert_eq!(good["purpose_auto"], true);
+    let preview = format!(
+        "/admin/api/calls/preview?date={}&event_id={}&index=0",
+        &good["timestamp"].as_str().unwrap()[..10],
+        good["event_id"].as_str().unwrap()
+    );
+    for (tenant, token, expected) in [
+        ("alpha", ALPHA, 401),
+        ("alpha", ADMIN_BETA, 401),
+        ("beta", ADMIN_BETA, 404),
+        ("alpha", ADMIN_ALPHA, 200),
+    ] {
+        let r = call(
+            &app,
+            Some(tenant),
+            Some(token),
+            "GET",
+            &preview,
+            Value::Null,
+            None,
+        )
+        .await;
+        assert_eq!(r.status, expected, "{}", r.body);
+        if expected == 200 {
+            assert_eq!(r.headers["cache-control"], "no-store");
+            assert_eq!(r.body["content"], project("# alpha workspace project"));
+        } else {
+            assert!(!r.body.to_string().contains("workspace project"));
+        }
+    }
     assert_eq!(
         query("/admin/api/runtime").await.body["metrics"]["observed_calls"],
         2

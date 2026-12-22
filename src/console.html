@@ -75,7 +75,7 @@
         <form id="runtime-filters" class="filters">
           <div><label for="runtime-namespace">统计空间</label><select id="runtime-namespace"><option value="">全部空间（全局）</option></select></div>
           <div><label for="runtime-days">统计窗口</label><select id="runtime-days"><option value="7">最近 7 天</option><option value="30" selected>最近 30 天</option><option value="90">最近 90 天</option></select></div>
-          <div><label for="runtime-purpose">用途</label><select id="runtime-purpose"><option value="">全部用途</option><option value="task">日常任务</option><option value="maintenance">维护</option><option value="diagnostic">诊断</option><option value="unlabelled">未标注（含历史）</option></select></div>
+          <div><label for="runtime-purpose">用途</label><select id="runtime-purpose"><option value="">全部用途</option><option value="task">日常任务</option><option value="retrieval">记忆检索</option><option value="maintenance">维护</option><option value="diagnostic">诊断</option><option value="unlabelled">未标注（含历史）</option></select></div>
           <button type="submit">查询</button>
         </form>
         <p id="runtime-state" class="hint" role="status" aria-live="polite"></p>
@@ -127,14 +127,30 @@
             <div><label for="calls-namespace">空间</label><select id="calls-namespace"><option value="">全部空间</option></select></div>
             <div><label for="calls-agent">Agent ID</label><input id="calls-agent" list="calls-agents" maxlength="128" placeholder="全部 Agent" spellcheck="false"><datalist id="calls-agents"></datalist></div>
             <div><label for="calls-project">项目 ID</label><input id="calls-project" maxlength="128" placeholder="全部项目" spellcheck="false"></div>
-            <div><label for="calls-purpose">用途</label><select id="calls-purpose"><option value="">全部用途</option><option value="task">日常任务</option><option value="maintenance">维护</option><option value="diagnostic">诊断</option><option value="unlabelled">未标注（含历史）</option></select></div>
+            <div><label for="calls-purpose">用途</label><select id="calls-purpose"><option value="">全部用途</option><option value="task">日常任务</option><option value="retrieval">记忆检索</option><option value="maintenance">维护</option><option value="diagnostic">诊断</option><option value="unlabelled">未标注（含历史）</option></select></div>
+            <div><label for="calls-activity">读写筛选</label>
+              <select id="calls-activity">
+                <option value="">全部</option>
+                <option value="memory_read">返回知识正文</option>
+                <option value="candidates">仅候选专题</option>
+                <option value="missing_project">无项目入口</option>
+                <option value="no_topics">暂无启用专题</option>
+                <option value="knowledge_write">写入长期知识</option>
+                <option value="no_knowledge">收尾未更新知识</option>
+              </select>
+            </div>
             <div><label for="calls-group">执行组 ID</label><input id="calls-group" maxlength="128" placeholder="全部执行组" spellcheck="false"></div>
           </div>
         </form>
         <div class="calls-feedback">
+          <div class="calls-mode" role="group" aria-label="调用日志视图">
+            <button type="button" id="calls-requests" aria-pressed="true" aria-controls="calls-list">逐请求</button>
+            <button type="button" id="calls-groups" aria-pressed="false" aria-controls="calls-list">按执行组</button>
+          </div>
           <p id="calls-state" class="hint" role="status" aria-live="polite"></p>
           <button id="calls-retry" type="button" hidden>重试</button>
         </div>
+        <p id="calls-group-note" class="hint" hidden>仅汇总本页筛选结果，执行组可能跨页。读写按已记录的明细项计数，耗时为请求处理时间之和。无执行组 ID 的请求单独显示。</p>
         <div id="calls-list" aria-busy="false"></div>
         <div class="pagination">
           <span id="calls-page"></span>
@@ -314,7 +330,10 @@
     <label for="agent-default-write">默认写入空间</label><select id="agent-default-write"></select><p id="agent-unsaved" class="unsaved" hidden>有未保存的修改</p><p id="agent-form-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close="agent-dialog">取消</button><button id="agent-save" type="submit" class="primary">保存权限</button></div>
   </form></dialog>
 
-  <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-title"><div class="dialog-heading"><h2 id="preview-title">文档预览</h2><button class="icon-button" type="button" data-close="preview-dialog" aria-label="关闭预览">×</button></div><p id="preview-path" class="mono muted"></p><p id="preview-sha" class="mono hint"></p><p id="preview-note" class="hint">只读 Markdown 原文</p><p id="preview-state" class="hint" role="status" aria-live="polite"></p><div id="preview-actions" class="button-row"></div><div id="execution-detail" hidden></div><details id="preview-raw"><summary>原始 JSON（只读）</summary><pre id="preview-content" tabindex="0"></pre></details></dialog>
+  <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-title"><div class="dialog-heading"><h2 id="preview-title">文档预览</h2><button class="icon-button" type="button" data-close="preview-dialog" aria-label="关闭预览">×</button></div><p id="preview-path" class="mono muted"></p><p id="preview-sha" class="mono hint"></p><p id="preview-note" class="hint">只读 Markdown 原文</p><p id="preview-state" class="hint" role="status" aria-live="polite"></p><div id="preview-actions" class="button-row"></div><div id="execution-detail" hidden></div>
+    <div id="call-history" hidden></div>
+    <details id="preview-raw"><summary>原始 JSON（只读）</summary><pre id="preview-content" tabindex="0"></pre></details>
+  </dialog>
   <dialog id="document-dialog" class="document-dialog" aria-labelledby="document-title">
     <div class="dialog-heading"><h2 id="document-title">编辑文档</h2><button class="icon-button" type="button" data-close="document-dialog" aria-label="关闭编辑">×</button></div>
     <p id="document-source" class="mono muted"></p><p id="document-budget" class="hint"></p>

@@ -1,14 +1,14 @@
 # Harness Server
 
-Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.7.1**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
+Rust 原生 Harness HTTP 服务和客户端，当前源码包版本 **0.7.2**，edition **2024**，最低 Rust **1.88**，HTTP 框架为 axum **0.8**。服务二进制为 `harness-server`，客户端为 `harness`。本公开仓库从干净源码快照开始，不包含旧仓库的提交、发布标签或产物；安装包见 [Releases](https://github.com/YS1109/harness-server-public/releases)，镜像发布状态见 [Actions](https://github.com/YS1109/harness-server-public/actions/workflows/publish-image.yml)。
 
 服务集中存储 Markdown，客户端通过 HTTP 路由记忆、维护 Session/Workstream 和提交结果。本版使用 Rust 引擎，不执行原 agent-home Python 引擎。**v1 是有限协议，不承诺兼容旧 Python 的全部 flags、字段或行为。**
 
 QQ 机器人 / Pi 主 Agent 可通过独立执行记录API持久化调度摘要、任务/尝试状态和执行中检查点，支持来源消息去重、条件领取、重启读取及独立的结果回复状态。把 [Pi执行记录接入指南](docs/PI-EXECUTION-INTEGRATION.md) 交给机器人代码的Agent集成；设计与后续边界见 [执行记录设计](docs/EXECUTION-RECORDS.md)。服务不执行任务或自动重派，真实QQ/Pi接入尚未验证。
 
-## v0.7.1 调用日志
+## v0.7.2 调用日志与历史读写
 
-在 `/admin` 打开 **调用日志**，或从运行概览点击 **查看失败**。默认显示最近 24 小时的业务调用；可按 Agent、项目、空间、命令和状态筛选。展开一行查看分阶段耗时、错误分类与路由结果，点 **查看同组** 追踪关联的开始、收尾与重放。复用已有统计事件，旧记录缺失的身份不回填，不收集请求正文。见[查询范围与分页](docs/OPERATIONS.md#调用日志)。
+在 `/admin` 打开 **调用日志**，展开请求核对返回和写入的文档、来源空间、专题匹配原因与变更字符数。点击条目可回看当时的正文、候选摘要、修改前后或当次日志新增片段；列表不载入正文。**更多筛选 → 读写筛选** 可单查「仅候选专题」「写入长期知识」「收尾未更新知识」等；**按执行组** 汇总本页关联请求，可用「查看同组」跨页追踪。旧日志不补算。服务端升级后采集，无需改 Agent 提示词、重新配对或增加业务请求。见[范围与回看边界](docs/OPERATIONS.md#调用日志)。
 
 ## v0.7 设备配对、后台登录与多租户
 
@@ -26,7 +26,7 @@ QQ 机器人 / Pi 主 Agent 可通过独立执行记录API持久化调度摘要�
 
 `/admin` 新增跨空间知识文档列表、原空间编辑、完整保存预览、差异确认及记忆归档/恢复。预览复用真实引擎重建索引并检查全部预算和关联；保存仍使用最新SHA、持久幂等和原子事务。冲突保留草稿供手动合并，未知结果保留原请求重试。交接、日志与执行记录使用专用流程；原文模板没有状态字段。操作范围和API见[知识文档管理](docs/KNOWLEDGE-MANAGEMENT.md)。
 
-检索诊断页面及 `route --explain` 按需返回有界排序依据。明确标为“只是背景”等的子句不参与主题竞争，其他检索语义保留。`--purpose task|maintenance|diagnostic` 可标记已有调用，`stats --purpose maintenance` 可筛选；未标注及旧数据保持 `unlabelled`，后台文档保存计为维护。日常任务不增加步骤或统计调用。
+检索诊断页面及 `route --explain` 按需返回有界排序依据。明确标为“只是背景”等的子句不参与主题竞争，其他检索语义保留。新调用按操作自动区分日常任务、记忆检索、维护和诊断，`--purpose task|retrieval|maintenance|diagnostic|unlabelled` 可显式覆盖；`stats --purpose maintenance` 可筛选。旧数据缺失用途仍为 `unlabelled`。日常任务不增加步骤或统计调用。
 
 `check-template` 显式检查标题层级、表头和checklist；支持从“模板结构”中的Markdown代码块提取骨架、替换标题占位符，本地文件模式无需凭据或网络。后台可从模板预览进入结构检查。结果只代表结构，不能证明内容正确；见[模板检查](docs/TEMPLATE-CHECK.md)。源码、Release、客户端安装和云端部署分别验收，版本号不会自动升级已有运行环境。
 

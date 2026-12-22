@@ -17,10 +17,15 @@ use std::{
 };
 
 mod calls;
+mod detail;
+mod preview;
 pub(crate) use calls::CallQuery;
+pub use detail::Detail;
+pub(crate) use preview::PreviewQuery;
 
 const MAX_DAY_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_EVENT_BYTES: u64 = 4096;
+// A full list page can contain 50 distinct documents with 128-byte IDs.
+const MAX_EVENT_BYTES: u64 = 32 * 1024;
 
 #[derive(Default, Serialize)]
 struct Coverage {
@@ -51,20 +56,47 @@ pub(crate) fn document_project(path: &str) -> Option<&str> {
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
     Task,
+    Retrieval,
     Maintenance,
     Diagnostic,
     #[serde(other)]
     Unlabelled,
 }
 impl Purpose {
+    // Classify only newly observed operations. Never infer a past intent or
+    // override an explicit label (including explicit unlabelled).
+    pub(crate) fn automatic(command: &str, request: &Value) -> Self {
+        match command {
+            "route" if request["explain"] == true => Self::Diagnostic,
+            "route" | "get" | "list" => Self::Retrieval,
+            "put" | "admin-document-put" => Self::Maintenance,
+            "start"
+            | "finish"
+            | "abort"
+            | "execution-create"
+            | "execution-checkpoint"
+            | "execution-cancel"
+            | "execution-delivery"
+            | "attempt-begin"
+            | "context-put"
+            | "execution-list"
+            | "execution-get"
+            | "attempt-get"
+            | "attempt-list"
+            | "context-get" => Self::Task,
+            _ => Self::Unlabelled,
+        }
+    }
+
     pub fn parse(value: &str) -> crate::error::Result<Self> {
         match value {
             "task" => Ok(Self::Task),
+            "retrieval" => Ok(Self::Retrieval),
             "maintenance" => Ok(Self::Maintenance),
             "diagnostic" => Ok(Self::Diagnostic),
             "unlabelled" => Ok(Self::Unlabelled),
             _ => Err(crate::error::invalid(
-                "purpose必须为task、maintenance、diagnostic或unlabelled",
+                "purpose必须为task、retrieval、maintenance、diagnostic或unlabelled",
             )),
         }
     }
@@ -101,6 +133,10 @@ pub struct Event {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub purpose: Option<Purpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose_auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
     #[serde(default)]
     pub event_id: Option<String>,
     #[serde(default)]
@@ -138,6 +174,7 @@ impl Event {
     fn valid(&self) -> bool {
         self.handler_ms.is_finite()
             && self.handler_ms >= 0.0
+            && self.detail.as_ref().is_none_or(Detail::valid)
             && valid_id(&self.namespace)
             && valid_id(&self.command)
             && self.agent_id.as_deref().is_none_or(valid_id)
@@ -487,7 +524,7 @@ impl Ledger {
             })
             .collect();
         coverage.dropped_events_this_process = self.dropped.load(Ordering::Relaxed);
-        let result = json!({"sample_at":now,"cache_hit":false,"cache_age_seconds":0,"command_metrics":commands,"purpose_metrics":purposes,"purpose_filter":purpose,"purpose_scope":"用途由调用方显式标注；未标注和历史缺失保持unlabelled，不推断任务归属。","metrics":all,"namespaces":groups,"window_days":days,"observed_since":first,"window_start":cutoff,"coverage_scope":"全局采集健康；无法归属空间的损坏记录与进程丢弃不按空间拆分。","coverage":coverage,"metrics_scope":"仅成功采集且进入业务处理器的调用；服务业务处理耗时含锁等待、逻辑与提交，不含鉴权/解析、执行队列等待、采集追加、模型思考、客户端启动及网络往返；鉴权/解析失败和health/stats/daily不采集。历史不会从旧日志补算。管理文档保存另计maintenance；诊断预览与统计查询不采集。","net_benefit":"尚未测量"});
+        let result = json!({"sample_at":now,"cache_hit":false,"cache_age_seconds":0,"command_metrics":commands,"purpose_metrics":purposes,"purpose_filter":purpose,"purpose_scope":"新调用优先使用显式用途，否则按操作自动分类；历史缺失保持未标注。分类不代表实际使用效果。","metrics":all,"namespaces":groups,"window_days":days,"observed_since":first,"window_start":cutoff,"coverage_scope":"全局采集健康；无法归属空间的损坏记录与进程丢弃不按空间拆分。","coverage":coverage,"metrics_scope":"仅成功采集且进入业务处理器的调用；服务业务处理耗时含锁等待、逻辑与提交，不含鉴权/解析、执行队列等待、采集追加、模型思考、客户端启动及网络往返；鉴权/解析失败和health/stats/daily不采集。历史不会从旧日志补算。管理文档保存另计maintenance；诊断预览与统计查询不采集。","net_benefit":"尚未测量"});
         if let Ok(mut cache) = self.cache.lock() {
             if cache.len() >= 32 {
                 cache.clear();
@@ -543,6 +580,8 @@ mod tests {
         Event {
             agent_id: None,
             purpose: None,
+            purpose_auto: None,
+            detail: None,
             event_id: Some(uuid::Uuid::new_v4().to_string()),
             service_version: Some(env!("CARGO_PKG_VERSION").into()),
             protocol: Some("v1".into()),

@@ -1,5 +1,5 @@
 //! Administrator-only, newest-first view over existing tenant-local telemetry.
-use super::{Coverage, Event, Ledger, Purpose, valid_id};
+use super::{Coverage, Event, Ledger, Purpose, detail::Activity, valid_id};
 use crate::error::{Result, invalid};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -24,6 +24,7 @@ pub(crate) struct CallQuery {
     command: Option<String>,
     purpose: Option<String>,
     outcome: Option<Outcome>,
+    activity: Option<Activity>,
     execution_group_id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
@@ -40,6 +41,9 @@ impl CallQuery {
             && (self.execution_group_id.is_none()
                 || self.execution_group_id == event.execution_group_id)
             && purpose.is_none_or(|p| p == event.purpose.unwrap_or(Purpose::Unlabelled))
+            && self.activity.is_none_or(|filter| {
+                event.success && event.detail.as_ref().is_some_and(|d| d.matches(filter))
+            })
             && match self.outcome {
                 None => true,
                 Some(Outcome::Success) => event.success,
@@ -144,7 +148,18 @@ impl Ledger {
             };
             next = Some(format!("{}.{}.{}", nanos(sample)?, nanos(last)?, index));
         }
-        let items: Vec<_> = rows.into_values().rev().collect();
+        // Revision locators are internal to the on-demand preview endpoint.
+        let items: Vec<_> = rows
+            .into_values()
+            .rev()
+            .map(|mut row| {
+                if let Some(detail) = row.detail.as_mut() {
+                    detail.revision = None;
+                    detail.previous_revision = None;
+                }
+                row
+            })
+            .collect();
         Ok(json!({
             "items": items, "next_cursor": next, "sample_at": sample,
             "window_start": cutoff, "window_days": days, "coverage": coverage,

@@ -24,6 +24,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/admin/api/overview", get(overview))
         .route("/admin/api/runtime", get(runtime))
         .route("/admin/api/calls", get(calls))
+        .route("/admin/api/calls/preview", get(call_preview))
         .route("/admin/api/storage", get(storage))
         .route("/admin/api/routing-evaluation", get(routing_evaluation))
         .route("/admin/api/executions", get(executions))
@@ -445,13 +446,17 @@ async fn update_document(
         let started = std::time::Instant::now();
         let mut lock_wait_ms = None;
         let mut commit_ms = None;
+        let mut previous = None;
+        let mut current = None;
         let result = (|| {
             let mut store = app.store.lock().map_err(|_| invalid("存储锁不可用"))?;
             lock_wait_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             let request = json!({"command":"document-update","request":change});
+            previous = store.revision.clone();
             let result = store.transact(&key, &request, |s| {
                 crate::document_management::apply(s, &change)
             });
+            current = store.revision.clone();
             commit_ms = store.last_commit_ms;
             result
         })();
@@ -462,6 +467,16 @@ async fn update_document(
         app.metrics.record(&crate::metrics::Event {
             agent_id: None,
             purpose: Some(crate::metrics::Purpose::Maintenance),
+            purpose_auto: Some(true),
+            detail: result.as_ref().ok().map(|response| {
+                crate::metrics::Detail::default().complete(
+                    "admin-document-put",
+                    &change.namespace,
+                    response,
+                    previous.as_deref(),
+                    current.as_deref(),
+                )
+            }),
             event_id: Some(uuid::Uuid::new_v4().to_string()),
             service_version: Some(env!("CARGO_PKG_VERSION").into()),
             protocol: Some("admin".into()),
@@ -572,6 +587,15 @@ async fn check_template(
     })
     .await
     .map_err(|_| invalid("模板检查失败"))?
+}
+
+async fn call_preview(
+    State(app): State<App>,
+    Query(query): Query<crate::metrics::PreviewQuery>,
+) -> Result<Json<Value>> {
+    tokio::task::spawn_blocking(move || app.metrics.preview(query, chrono::Utc::now()).map(Json))
+        .await
+        .map_err(|_| invalid("历史版本读取失败"))?
 }
 
 async fn calls(

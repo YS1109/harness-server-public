@@ -5,8 +5,8 @@
   const kinds = { project: '项目', project_topic: '专题', process: '流程', template: '模板', session: '会话', workstream: '工作流', execution_task: '执行任务', execution_attempt: '执行尝试', execution_context: '执行上下文', log: '日志' };
   const statuses = { ACTIVE: '使用中', ARCHIVED: '已归档', IDLE: '空闲', COMPLETED: '已完成', WAITING_USER: '等待用户', QUEUED: '排队中', DISPATCHING: '分派中', RUNNING: '运行中', RECONCILING: '核对中', SUCCEEDED: '已成功', FAILED: '失败', CANCELLED: '已取消', PENDING: '待回复', SENT: '已回复', DELIVERED: '已送达', NONE: '尚无回复', UNKNOWN: '结果未知' };
   const documentStatuses = ['ACTIVE', 'ARCHIVED', 'IDLE', 'RUNNING', 'WAITING_USER', 'COMPLETED'];
-  const purposeNames = { task:'日常任务', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
-  const diagnosticLabels = { field_format: '字段格式', body_budget: '正文预算', other_validation: '其他校验', unclassified: '未分类（含历史）', auto: '已选择专题（含显式指定）', candidates: '仅候选摘要', none: '无专题或候选', unknown: '未观测/失败（含历史）' };
+  const purposeNames = { task:'日常任务', retrieval:'记忆检索', maintenance:'维护', diagnostic:'诊断', unlabelled:'未标注（含历史）' };
+  const diagnosticLabels = { field_format: '字段格式', body_budget: '正文预算', other_validation: '其他校验', unclassified: '未分类（含历史）', auto: '已选择专题（含显式指定）', candidates: '仅候选摘要', none: '未选中专题，也无专题候选', unknown: '未观测/失败（含历史）' };
   const state = { authenticated: false, tenant: '', reauth: false, resumeDialog: null, epoch: 0, overview: null, namespace: null, view: 'runtime', tab: 'content', offset: 0, kind: '', project: '', query: '', status: '', sort: 'path', total: 0, remaining: 0, documentsBusy: false, documentSequence: 0, previewSequence: 0, overviewSequence: 0, runtimeSequence: 0, browseSequence: 0, browseBusy: false, browseOffset: 0, browseRemaining: 0, browseFilters: null, browsePages: {}, runtimeCache: new Map(), runtimeDisplayed: null, storageReport: null, storageSequence: 0, routingCache: new Map(), pending: null, mutationBusy: false, fresh: false, editor: null, dirty: false };
   Object.assign(state, { knowledgeOffset: 0, knowledgeRemaining: 0, knowledgeSequence: 0, knowledgeBusy: false, documentSequenceEdit: 0, diagnosisSequence: 0, templateSequence: 0, template: null, previewData: null });
   Object.assign(state, { accessId: null, accessReads: [], copySequence: 0, accessStale: false, pairing: null, pairingTarget: null });
@@ -16,9 +16,23 @@
   const callFields = {
     days: 'calls-days', outcome: 'calls-outcome', command: 'calls-command',
     namespace: 'calls-namespace', agent_id: 'calls-agent', project: 'calls-project',
-    purpose: 'calls-purpose', execution_group_id: 'calls-group',
+    purpose: 'calls-purpose', activity: 'calls-activity', execution_group_id: 'calls-group',
   };
   let callPage = null;
+  let callsGrouped = false;
+  const routeOutcomes = {
+    'no-project': '未找到项目入口', 'no-topics': '暂无启用专题', explicit: '显式指定专题',
+    auto: '自动匹配专题', 'candidates-only': '仅请求候选', 'no-query': '未提供检索词',
+    ambiguous: '多个专题并列，退回候选', fallback: '未命中专题，退回候选',
+  };
+  const readActions = { content: '正文', reference: '引用', candidate: '候选摘要', summary: '摘要' };
+  const writeActions = { create: '新建', update: '更新', delete: '删除', append: '追加', index: '更新' };
+  const historyLabels = { content: '查看历史正文', candidate: '查看候选摘要', append: '查看新增片段', create: '查看新建内容' };
+  const writeKinds = {
+    project: '长期知识', project_topic: '长期知识', process: '长期知识', template: '模板',
+    session: '交接', workstream: '交接', log: '日志',
+    execution_task: '执行记录', execution_attempt: '执行记录', execution_context: '执行记录',
+  };
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -653,6 +667,8 @@
     cancelRead('preview');
     state.previewSequence++;
     $('execution-detail').replaceChildren(); $('execution-detail').hidden = true;
+    $('call-history').replaceChildren(); $('call-history').hidden = true;
+    $('preview-raw').hidden = false;
     $('preview-raw').open = false;
     $('preview-actions').replaceChildren(); state.previewData = null;
     if ($('preview-dialog').open) $('preview-dialog').close();
@@ -926,7 +942,7 @@
   function setCallFilters(filters = {}) {
     $('calls-filters').reset();
     for (const [key, value] of Object.entries(filters)) $(callFields[key]).value = value;
-    showCallFilters(!!(filters.namespace || filters.purpose || filters.execution_group_id));
+    showCallFilters(!!(filters.namespace || filters.purpose || filters.activity || filters.execution_group_id));
   }
   function callQuery() {
     const query = new URLSearchParams();
@@ -938,6 +954,7 @@
   }
   function clearCalls() {
     cancelRead('calls'); callPage = null;
+    if (!$('call-history').hidden) clearPreview();
     $('calls-list').replaceChildren();
     $('calls-list').setAttribute('aria-busy', 'false');
     $('calls-state').textContent = ''; $('calls-page').textContent = '';
@@ -949,6 +966,162 @@
     if (event.success !== true) return element('span', '未知', 'badge archived');
     if (event.retry) return element('span', '幂等重放', 'badge replay');
     return element('span', '成功', 'badge');
+  }
+  function callPurpose(event) {
+    if (!event.purpose || event.purpose === 'unlabelled') return purposeNames.unlabelled;
+    const purpose = purposeNames[event.purpose] || event.purpose;
+    if (event.purpose_auto === true) return `${purpose}（自动判定）`;
+    if (event.purpose_auto === false) return `${purpose}（显式指定）`;
+    return purpose;
+  }
+  function callSpace(id) {
+    const space = namespaces().find((item) => item.id === id);
+    return space?.name ? spaceLabel(space) : id || '未知空间';
+  }
+  function writeCategory(item) {
+    return item.action === 'index' ? '索引' : writeKinds[item.kind] || '其他';
+  }
+  function recordedDetail(event) {
+    const detail = event.detail;
+    if (event.success !== true || !Array.isArray(detail?.items)) return null;
+    if (!event.retry) return detail;
+    // Replays return documents, but cannot commit writes or preview the original revision.
+    return {
+      route_outcome: detail.route_outcome, topic_count: detail.topic_count, omitted: detail.omitted,
+      items: detail.items.filter((item) => readActions[item.action]),
+    };
+  }
+  function callActivity(events) {
+    const reads = new Map();
+    const writes = new Map();
+    let failed = 0, replays = 0, unknown = 0, omitted = 0;
+    for (const event of events) {
+      if (event.success === false) { failed++; continue; }
+      if (event.retry) replays++;
+      const detail = recordedDetail(event);
+      if (!detail) { unknown++; continue; }
+      omitted += detail.omitted || 0;
+      for (const item of detail.items) {
+        const read = readActions[item.action];
+        const counts = read ? reads : writes;
+        const label = item.action === 'content'
+          ? (kinds[item.kind] || '文档') + '正文'
+          : read || writeCategory(item);
+        counts.set(label, (counts.get(label) || 0) + 1);
+      }
+    }
+    const parts = [];
+    for (const [label, counts] of [['返回', reads], ['写入', writes]]) {
+      if (counts.size) parts.push(label + ' ' + [...counts].map(([name, count]) => `${name} ${count}`).join('、'));
+    }
+    if (omitted) parts.push(`另省略 ${number(omitted)} 项`);
+    if (failed) parts.push(`失败 ${failed} 次`);
+    if (replays) parts.push(`重放 ${replays} 次（未重复写入）`);
+    if (unknown) parts.push(`读写未知 ${unknown} 次`);
+    return parts.join(' · ') || '无文档读写';
+  }
+  function callSummary(event) {
+    const detail = recordedDetail(event);
+    if (!detail) {
+      if (event.success === false) return '请求失败，读写未确认';
+      if (event.retry) return '返回明细未知，未重复写入';
+      return '读写明细未知';
+    }
+    const parts = [];
+    if (detail.session_action) parts.push(detail.session_action === 'created' ? '新建会话' : '续接会话');
+    if (detail.route_outcome) parts.push(routeOutcomes[detail.route_outcome] || detail.route_outcome);
+    parts.push(callActivity([event]));
+    if (detail.memory_updates === 0) parts.push('未更新长期知识');
+    return parts.join(' · ');
+  }
+  function itemCharacters(item) {
+    if (item.action === 'append') return Number.isFinite(item.characters) ? `新增 ${number(item.characters)} 字符` : '新增字符未知';
+    if (Number.isFinite(item.before_characters)) {
+      const after = item.action === 'delete' ? '已删除' : number(item.characters, ' 字符');
+      return `${number(item.before_characters, ' 字符')} → ${after}`;
+    }
+    return Number.isFinite(item.characters) ? number(item.characters, ' 字符') : '字符数未知';
+  }
+  function callDocumentId(item) {
+    const id = item.id || 'ID 未记录';
+    return item.kind === 'project_topic' && item.parent ? `${item.parent} / ${id}` : id;
+  }
+  function callDocuments(event) {
+    const detail = recordedDetail(event);
+    const section = element('div', undefined, 'call-documents');
+    if (!detail) return section;
+    const reads = element('ul');
+    const writes = element('ul');
+    detail.items.forEach((item, index) => {
+      const read = readActions[item.action];
+      const action = read || writeActions[item.action];
+      const entry = element('li');
+      const space = element('span', callSpace(item.namespace), 'call-source');
+      space.title = item.namespace;
+      const kind = kinds[item.kind] || item.kind;
+      const identity = element('span', kind, 'call-document');
+      identity.append(element('code', callDocumentId(item)));
+      entry.append(element('span', read || `${writeCategory(item)} · ${action}`, 'call-action'),
+        space, identity, element('span', itemCharacters(item), 'call-characters'));
+      if (!event.retry && item.preview === true && event.event_id && /^\d{4}-\d{2}-\d{2}T/.test(event.timestamp)) {
+        const label = historyLabels[item.action] || (read ? '查看历史内容' : '查看历史变更');
+        const previewButton = button(label, () => previewCall(event, index), 'text-link');
+        previewButton.setAttribute('aria-label', `${label} · ${space.textContent} · ${identity.textContent}`);
+        entry.append(previewButton);
+      }
+      (read ? reads : writes).append(entry);
+    });
+    if (reads.children.length) section.append(element('h3', '返回清单'), reads);
+    if (writes.children.length) section.append(element('h3', '写入清单'), writes);
+    if (detail.omitted > 0) section.append(element('p', `另有 ${number(detail.omitted)} 项已省略，以上仅统计可见明细。`, 'hint'));
+    return section;
+  }
+  async function previewCall(event, index) {
+    if (!state.authenticated || !callPage?.items?.includes(event) || $('logout').disabled) return;
+    clearPreview();
+    const sequence = state.previewSequence;
+    const item = event.detail.items[index];
+    const history = $('call-history');
+    history.hidden = false;
+    $('preview-raw').hidden = true;
+    $('preview-title').textContent = item.action === 'candidate' ? '调用时的候选标题与摘要' : '调用时的历史内容';
+    $('preview-path').textContent = [callSpace(item.namespace), kinds[item.kind], callDocumentId(item)].join(' · ');
+    const action = readActions[item.action] || `${writeCategory(item)} · ${writeActions[item.action]}`;
+    $('preview-note').textContent = `${dateLabel(event.timestamp)} · ${event.command} · ${action}`;
+    $('preview-state').textContent = '正在读取历史内容…';
+    $('preview-dialog').showModal();
+    const query = new URLSearchParams({ date: event.timestamp.slice(0, 10), event_id: event.event_id, index });
+    try {
+      const data = await request(`/admin/api/calls/preview?${query}`, { group: 'preview' });
+      if (sequence !== state.previewSequence) return;
+      if (typeof data?.content !== 'string') throw new Error('无效响应');
+      $('preview-state').textContent = '';
+      if (item.action === 'append') {
+        history.append(element('h4', '本次新增片段'), element('pre', data.content));
+      } else if (typeof data.before === 'string') {
+        appendDiff(history, data.before, data.content);
+        const full = element('details');
+        full.append(element('summary', '查看变更前后全文'), element('h4', '变更前'), element('pre', data.before),
+          element('h4', '变更后'), element('pre', data.content));
+        history.append(full);
+      } else {
+        history.append(element('pre', data.content));
+      }
+    } catch (error) {
+      if (sequence !== state.previewSequence) return;
+      $('preview-state').textContent = error.status ? `历史内容不可用（HTTP ${error.status}）。` : '历史内容读取失败，请关闭后重试。';
+    }
+  }
+  function groupShortcut(event) {
+    const sameGroup = button('查看同组', () => {
+      if (!callPage?.items?.includes(event)) return;
+      setCallFilters({ days: callPage.filters.get('days'), execution_group_id: event.execution_group_id });
+      setCallMode(false);
+      loadCalls();
+      $('calls-title').scrollIntoView?.();
+    }, 'text-link');
+    sameGroup.title = '保留时间范围，仅按此执行组查询';
+    return sameGroup;
   }
   function callDetails(event) {
     const fields = element('dl', undefined, 'call-fields');
@@ -970,26 +1143,24 @@
     add('锁等待', number(event.lock_wait_ms, ' ms'));
     add('操作', number(event.operation_ms, ' ms'));
     add('提交', number(event.commit_ms, ' ms'));
-    add('返回字符', number(event.returned_characters));
-    add('交接字符', number(event.handoff_characters));
-    if (['route', 'start'].includes(event.command)) add('路由结果', diagnosticLabels[event.route_result] || event.route_result || '未观测');
-    add('用途', purposeNames[event.purpose || 'unlabelled'] || event.purpose);
+    const detail = recordedDetail(event);
+    if (['route', 'start', 'get'].includes(event.command)) {
+      const memory = detail && event.command !== 'get';
+      add(memory ? '记忆正文字符' : '返回字符', number(event.returned_characters));
+    }
+    if (event.command === 'start') add('交接字符', number(event.handoff_characters));
+    if (Number.isFinite(detail?.memory_updates)) add('专题 / 流程更新', number(detail.memory_updates, ' 项'));
+    if (detail?.route_outcome) add('专题匹配', routeOutcomes[detail.route_outcome] || detail.route_outcome);
+    else if (['route', 'start'].includes(event.command)) add('专题匹配', diagnosticLabels[event.route_result] || event.route_result || '未观测');
+    if (Number.isFinite(detail?.topic_count)) add('专题总数', number(detail.topic_count));
+    add('用途', callPurpose(event));
     add('协议', event.protocol);
     add('服务版本', event.service_version);
     add('Agent ID', event.agent_id);
     add('空间 ID', event.namespace);
     add('事件 ID', event.event_id);
     const group = event.execution_group_id;
-    if (group) {
-      const field = add('执行组', group);
-      const sameGroup = button('查看同组', () => {
-        setCallFilters({ days: callPage.filters.get('days'), execution_group_id: group });
-        loadCalls();
-        $('calls-title').scrollIntoView?.();
-      }, 'text-link');
-      sameGroup.title = '保留时间范围，仅按此执行组查询';
-      field.append(sameGroup);
-    }
+    if (group) add('执行组', group).append(groupShortcut(event));
     return fields;
   }
   function callRow(event) {
@@ -999,23 +1170,70 @@
     if (event.timestamp) { time.dateTime = event.timestamp; time.title = event.timestamp; }
     const agent = agents().find((item) => item.id === event.agent_id);
     const agentName = event.protocol === 'admin' ? '管理后台' : agent?.name || event.agent_id || '未知';
-    const space = namespaces().find((item) => item.id === event.namespace);
     const scope = element('span', event.project || '—', 'call-scope');
-    scope.append(element('small', space ? spaceLabel(space) : event.namespace || '—'));
+    scope.append(element('small', event.namespace ? callSpace(event.namespace) : '—'));
+    const activity = element('span', undefined, 'call-activity');
+    if (callsGrouped && !event.execution_group_id) activity.append(element('span', '未分组'));
+    activity.append(element('span', callPurpose(event), 'call-purpose'), element('span', callSummary(event)));
     summary.append(time, element('strong', event.command || '—'), element('span', agentName, 'call-agent'),
-      scope, callStatus(event), element('span', number(event.handler_ms, ' ms'), 'call-duration'));
-    row.append(summary, callDetails(event));
+      scope, callStatus(event), element('span', number(event.handler_ms, ' ms'), 'call-duration'), activity);
+    row.append(summary, callDocuments(event), callDetails(event));
     return row;
   }
-  function renderCalls(data) {
-    const list = $('calls-list');
-    if (data.items.length) {
+  function callGroup(events) {
+    const first = events[0];
+    if (!first.execution_group_id) return callRow(first);
+    const group = element('details', undefined, 'call-group');
+    const summary = element('summary');
+    const projects = [...new Set(events.map((event) => event.project).filter(Boolean))].join('、');
+    const commands = [...new Set(events.map((event) => event.command))].join('、');
+    const title = element('span', `${projects || '项目未知'} · ${commands}`, 'call-group-title');
+    title.append(element('small', `最近 ${dateLabel(first.timestamp)}`));
+    const timed = events.filter((event) => Number.isFinite(event.handler_ms));
+    const total = timed.reduce((sum, event) => sum + event.handler_ms, 0);
+    let duration = timed.length ? number(total, ' ms') : '未观测';
+    if (timed.length && timed.length < events.length) duration += `（仅 ${timed.length} 次）`;
+    summary.append(title, element('span', `本页 ${events.length} 次请求`),
+      element('span', `处理合计 ${duration}`, 'call-duration'), element('span', callActivity(events), 'call-activity'));
+    const actions = element('div', undefined, 'call-group-actions');
+    actions.append(element('code', `执行组 ${first.execution_group_id}`), groupShortcut(first));
+    group.append(summary, actions, ...events.map(callRow));
+    return group;
+  }
+  function setCallMode(grouped) {
+    callsGrouped = grouped;
+    $('calls-requests').setAttribute('aria-pressed', String(!grouped));
+    $('calls-groups').setAttribute('aria-pressed', String(grouped));
+    $('calls-group-note').hidden = !grouped;
+  }
+  function renderCallRows(items) {
+    const root = $('calls-list');
+    root.replaceChildren();
+    if (!items.length) return;
+    if (callsGrouped) {
+      const groups = new Map();
+      for (const event of items) {
+        // Keep ungrouped requests separate and preserve newest-first page order.
+        const key = event.execution_group_id || Symbol();
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(event);
+      }
+      root.append(...[...groups.values()].map(callGroup));
+    } else {
       const header = element('div', undefined, 'call-grid call-header');
       for (const label of ['本地时间', '命令', 'Agent', '项目 / 空间', '状态', '处理耗时']) header.append(element('span', label));
-      list.append(header, ...data.items.map(callRow));
+      root.append(header, ...items.map(callRow));
     }
+  }
+  function renderCalls(data) {
+    renderCallRows(data.items);
     const messages = [];
     if (!data.items.length) messages.push('当前范围暂无调用记录');
+    const activity = callPage.filters.get('activity');
+    if (activity) {
+      const option = [...$('calls-activity').options].find((item) => item.value === activity);
+      messages.push(`${option?.textContent || activity}（仅含有读写明细的记录）`);
+    }
     if (data.sample_at) messages.push(`采样于 ${dateLabel(data.sample_at)}`);
     const coverage = data.coverage || {};
     for (const [label, count] of [['损坏事件', coverage.malformed_events], ['不可读文件', coverage.unreadable_files], ['本进程丢弃事件', coverage.dropped_events_this_process]]) {
@@ -1041,6 +1259,7 @@
       if (callPage !== page) return;
       if (!Array.isArray(data.items) || (data.next_cursor != null && typeof data.next_cursor !== 'string')) throw new Error('无效响应');
       renderCalls(data);
+      page.items = data.items;
       page.next = data.next_cursor;
     } catch (error) {
       if (callPage !== page) return;
@@ -1386,14 +1605,17 @@
   function renderDiff(change) {
     const section = element('section');
     section.append(element('h3',`${change.namespace} · ${change.path}`),element('p',budgetText(change.budget),'hint'));
-    const before = (change.before || '').split('\n'); const after = (change.after || '').split('\n');
+    appendDiff(section, change.before || '', change.after || '');
+    return section;
+  }
+  function appendDiff(section, original, updated) {
+    const before = original.split('\n'); const after = updated.split('\n');
     let prefix = 0; let suffix = 0;
     while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
     while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix++;
     section.append(element('p',`保留相同开头 ${prefix} 行和结尾 ${suffix} 行；以下完整展示替换区间。`,'hint'));
     section.append(element('h4','原版本中的替换区间'),element('pre',before.slice(prefix,before.length-suffix).join('\n') || '（空）','diff-before'));
     section.append(element('h4','保存后的替换区间'),element('pre',after.slice(prefix,after.length-suffix).join('\n') || '（空）','diff-after'));
-    return section;
   }
   async function validateDocument() {
     const editor = state.editor; const payload = documentPayload();
@@ -1703,7 +1925,7 @@
     ['namespace-list', 'agents-list', 'member-agent', 'members-body', 'audit-table', 'counts'].forEach((id) => $(id).replaceChildren());
     ['namespace-title', 'namespace-description', 'namespace-id', 'namespace-status', 'limits-text', 'agent-count', 'pending-description', 'namespace-form-note', 'login-error'].forEach((id) => { $(id).textContent = ''; });
     $('namespace-search').value = ''; $('filters').reset(); $('login-form').reset();
-    $('runtime-filters').reset(); $('browse-filters').reset(); setCallFilters(); populateSpaces();
+    $('runtime-filters').reset(); $('browse-filters').reset(); setCallFilters(); setCallMode(false); populateSpaces();
     renderNavigation(); renderNamespace();
     $('workspace').hidden = true; $('login-view').hidden = false;
     $('refresh').hidden = true; $('logout').hidden = true;
@@ -1829,6 +2051,7 @@
     if ($('logout').disabled) return;
     $('logout').disabled = true;
     closePairing();
+    if (!$('call-history').hidden) clearPreview();
     try {
       await request('/admin/api/logout', { method: 'POST', body: '{}' });
       resetLocal(); $('admin-username').focus();
@@ -1862,6 +2085,7 @@
   $('pairing-dialog').addEventListener('cancel', (event) => { event.preventDefault(); closePairing(); });
   $('pairing-dialog').addEventListener('close', () => { if (!$('pairing-dialog').open) closePairing(); });
   window.addEventListener('pagehide', closePairing);
+  window.addEventListener('pagehide', () => { if (!$('call-history').hidden) clearPreview(); });
   window.addEventListener('focus', checkPairing);
   document.addEventListener('visibilitychange', checkPairing);
   $('access-create').addEventListener('click', () => openNamespace(true));
@@ -1885,6 +2109,15 @@
   $('runtime-filters').addEventListener('submit', (event) => { event.preventDefault(); loadRuntime(); });
   ['runtime-namespace', 'runtime-days', 'runtime-purpose'].forEach((id) => $(id).addEventListener('change', () => $('runtime-filters').requestSubmit()));
   $('calls-more').addEventListener('click', () => showCallFilters($('calls-extra').hidden));
+  for (const id of ['calls-requests', 'calls-groups']) {
+    $(id).addEventListener('click', () => {
+      const grouped = id === 'calls-groups';
+      if (grouped === callsGrouped) return;
+      if (!$('call-history').hidden) clearPreview();
+      setCallMode(grouped);
+      if (callPage?.items) renderCallRows(callPage.items);
+    });
+  }
   $('calls-filters').addEventListener('submit', (event) => { event.preventDefault(); loadCalls(); });
   $('calls-reset').addEventListener('click', () => { setCallFilters(); loadCalls(); });
   $('calls-retry').addEventListener('click', () => {

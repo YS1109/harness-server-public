@@ -235,6 +235,27 @@ async fn phases_groups_replays_and_scoped_protocol_have_honest_denominators() {
     assert_eq!(items[0]["command"], "finish");
     assert_eq!(items[1]["retry"], true);
     assert_eq!(items[2]["retry"], false);
+    assert!(
+        items
+            .iter()
+            .all(|e| e["purpose"] == "task" && e["purpose_auto"] == true)
+    );
+    let original = &items[2]["detail"];
+    assert_eq!(original["route_outcome"], "no-project");
+    assert_eq!(original["session_action"], "created");
+    assert_eq!(original["items"].as_array().unwrap().len(), 4);
+    let replay = &items[1]["detail"];
+    assert!(replay["session_action"].is_null());
+    assert_eq!(replay["items"].as_array().unwrap().len(), 2);
+    assert!(
+        replay["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["action"] == "content" && x["preview"] == false)
+    );
+    assert_eq!(items[0]["detail"]["memory_updates"], 0);
+    assert_eq!(items[0]["detail"]["items"].as_array().unwrap().len(), 3);
     assert_eq!(
         call(
             &app,
@@ -470,6 +491,17 @@ async fn finish_process_budget_failure_rolls_back_handoff_topic_and_receipt() {
     assert_eq!(details["limit"], 2000);
     assert_eq!(details["reduce_by"], 5);
     assert_eq!(details["saved"], false);
+    let (_, events) = call(
+        &app,
+        true,
+        "GET",
+        "/admin/api/calls?command=finish",
+        Value::Null,
+        None,
+    )
+    .await;
+    assert_eq!(events["items"][0]["success"], false);
+    assert!(events["items"][0].get("detail").is_none());
     let (_, after) = call(&app, true, "GET", "/admin/api/runtime", Value::Null, None).await;
     assert_eq!(before["storage"]["revision"], after["storage"]["revision"]);
     assert_eq!(before["storage"]["receipts"], after["storage"]["receipts"]);

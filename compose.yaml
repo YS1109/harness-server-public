@@ -1,6 +1,6 @@
 services:
   harness-server:
-    image: harness-server:0.7.1
+    image: harness-server:0.7.2
     build:
       context: .
       dockerfile: Dockerfile
